@@ -258,8 +258,8 @@ jobs:
       runs-on: ubuntu-latest
       strategy:
         matrix:
-          # home@0.5.12 (which is sqlx dependency) requires rustc 1.88
-          msrv: ["1.88.0"]
+          # parking_lot@0.13.0 (via diesel's r2d2) requires rustc 1.95, sqlx 0.9 requires 1.94
+          msrv: ["1.95.0"]
       name: ubuntu / ${{ matrix.msrv }}
       steps:
         - uses: actions/checkout@v7

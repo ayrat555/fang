@@ -76,7 +76,7 @@ impl<'a> FromRow<'a, MySqlRow> for Task {
 
 impl FangQueryable<MySql> for BackendSqlXMySQL {
     async fn insert_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -118,7 +118,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
     }
 
     async fn update_task_state(
-        query: &str,
+        query: &'static str,
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -158,7 +158,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
     }
 
     async fn insert_task_uniq(
-        query: &str,
+        query: &'static str,
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -206,7 +206,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
     }
 
     async fn fail_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -247,7 +247,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
     }
 
     async fn retry_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -293,7 +293,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
     }
 
     async fn insert_task_if_not_exists(
-        queries: (&str, &str),
+        queries: (&'static str, &'static str),
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {

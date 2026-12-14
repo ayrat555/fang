@@ -155,11 +155,11 @@ where
     for<'r> &'r Uuid: Encode<'r, DB> + Type<DB>,
     for<'r> &'r serde_json::Value: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Pool<DB>: Executor<'r, Database = DB>,
-    for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
+    <DB as Database>::Arguments: IntoArguments<DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
     async fn fetch_task_type(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -179,7 +179,7 @@ where
     }
 
     async fn find_task_by_uniq_hash(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: &QueryParams<'_>,
     ) -> Option<Task> {
@@ -195,7 +195,7 @@ where
     }
 
     async fn find_task_by_id(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -207,7 +207,7 @@ where
     }
 
     async fn retry_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -235,7 +235,7 @@ where
     }
 
     async fn insert_task_uniq(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -262,7 +262,7 @@ where
     }
 
     async fn insert_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -285,7 +285,7 @@ where
     }
 
     async fn update_task_state(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -306,7 +306,7 @@ where
     }
 
     async fn fail_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
@@ -327,7 +327,7 @@ where
         Ok(failed_task)
     }
 
-    async fn remove_all_task(query: &str, pool: &Pool<DB>) -> Result<u64, AsyncQueueError> {
+    async fn remove_all_task(query: &'static str, pool: &Pool<DB>) -> Result<u64, AsyncQueueError> {
         // This converts <DB>QueryResult to AnyQueryResult and then to u64
         // do not delete into() method and do not delete Into<AnyQueryResult> trait bound
         Ok(sqlx::query(query)
@@ -338,7 +338,7 @@ where
     }
 
     async fn remove_all_scheduled_tasks(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
     ) -> Result<u64, AsyncQueueError> {
         let now = Utc::now();
@@ -355,7 +355,7 @@ where
     }
 
     async fn remove_task(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
@@ -379,7 +379,7 @@ where
     }
 
     async fn remove_task_by_metadata(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
@@ -396,7 +396,7 @@ where
     }
 
     async fn remove_task_type(
-        query: &str,
+        query: &'static str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
@@ -411,7 +411,7 @@ where
     }
 
     async fn insert_task_if_not_exists(
-        queries: (&str, &str),
+        queries: (&'static str, &'static str),
         pool: &Pool<DB>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
