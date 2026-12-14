@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- keep an async worker running after a queue error, and fail a task whose metadata doesn't deserialize - [#166]
+
+[#166]: https://github.com/ayrat555/fang/issues/166
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]
