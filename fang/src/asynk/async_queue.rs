@@ -630,6 +630,20 @@ impl AsyncQueueable for AsyncQueue {
     }
 }
 
+#[cfg(test)]
+impl AsyncQueue {
+    /// Another queue on the same DB, with its own pool of `max_pool_size` connections
+    pub(crate) async fn with_max_pool_size(&self, max_pool_size: u32) -> Self {
+        let mut queue = Self::builder()
+            .uri(self.uri.clone())
+            .max_pool_size(max_pool_size)
+            .build();
+
+        queue.connect().await.unwrap();
+        queue
+    }
+}
+
 #[cfg(all(test, feature = "asynk-postgres"))]
 impl AsyncQueue {
     /// Provides an AsyncQueue connected to its own DB

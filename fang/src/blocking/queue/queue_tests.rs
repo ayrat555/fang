@@ -1,3 +1,4 @@
+use crate::blocking::queue::Queue;
 use crate::blocking::queue::Queueable;
 use crate::runnable::Runnable;
 use crate::typetag;
@@ -338,3 +339,35 @@ macro_rules! test_queue {
 }
 
 pub(crate) use test_queue;
+
+// Commits, because each insert has to see the rows the others commit on their own connections
+#[test]
+#[ignore]
+fn concurrent_uniq_inserts_keep_one_task() {
+    let pool = Queue::connection_pool(8);
+
+    let inserters: Vec<_> = (0..8)
+        .map(|_| {
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let mut connection = pool.get().unwrap();
+                for number in 0..10 {
+                    Queue::insert_query(&mut connection, &AyratTask { number }, Utc::now())
+                        .unwrap();
+                }
+            })
+        })
+        .collect();
+    for inserter in inserters {
+        inserter.join().unwrap();
+    }
+
+    let mut connection = pool.get().unwrap();
+    let rows: Vec<usize> = (0..10)
+        .map(|number| {
+            Queue::remove_task_by_metadata_query(&mut connection, &AyratTask { number }).unwrap()
+        })
+        .collect();
+
+    assert_eq!(vec![1; 10], rows);
+}

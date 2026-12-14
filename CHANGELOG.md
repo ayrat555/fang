@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- lock the find-then-insert of a uniq task in both queues, so concurrent inserts of the same task keep one row, and return a lookup error instead of inserting a duplicate - [#146]
+- require `sqlx` `0.8.4` or later, for `begin_with` - [#146]
+
+[#146]: https://github.com/ayrat555/fang/issues/146
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]

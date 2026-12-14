@@ -155,6 +155,7 @@ where
     for<'r> &'r Uuid: Encode<'r, DB> + Type<DB>,
     for<'r> &'r serde_json::Value: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Pool<DB>: Executor<'r, Database = DB>,
+    for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
     for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
@@ -180,18 +181,19 @@ where
 
     async fn find_task_by_uniq_hash(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut <DB as Database>::Connection,
         params: &QueryParams<'_>,
-    ) -> Option<Task> {
+    ) -> Result<Option<Task>, AsyncQueueError> {
         let metadata = params.metadata.unwrap();
 
         let uniq_hash = calculate_hash(&metadata.to_string());
 
-        sqlx::query_as(query)
+        let task: Option<Task> = sqlx::query_as(query)
             .bind(uniq_hash)
-            .fetch_one(pool)
-            .await
-            .ok()
+            .fetch_optional(conn)
+            .await?;
+
+        Ok(task)
     }
 
     async fn find_task_by_id(
@@ -236,7 +238,7 @@ where
 
     async fn insert_task_uniq(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut <DB as Database>::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -256,7 +258,7 @@ where
             .bind(task_type)
             .bind(uniq_hash)
             .bind(scheduled_at)
-            .fetch_one(pool)
+            .fetch_one(conn)
             .await?;
         Ok(task)
     }
@@ -410,14 +412,22 @@ where
             .rows_affected())
     }
 
+    /// Each backend holds a lock on the task's uniq hash around `find_or_insert_task_uniq`,
+    /// so two callers can't both miss the task and insert it twice
     async fn insert_task_if_not_exists(
         queries: (&str, &str),
         pool: &Pool<DB>,
         params: QueryParams<'_>,
+    ) -> Result<Task, AsyncQueueError>;
+
+    async fn find_or_insert_task_uniq(
+        queries: (&str, &str),
+        conn: &mut <DB as Database>::Connection,
+        params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
-        match Self::find_task_by_uniq_hash(queries.0, pool, &params).await {
+        match Self::find_task_by_uniq_hash(queries.0, &mut *conn, &params).await? {
             Some(task) => Ok(task),
-            None => Self::insert_task_uniq(queries.1, pool, params).await,
+            None => Self::insert_task_uniq(queries.1, conn, params).await,
         }
     }
 }
