@@ -49,6 +49,22 @@ pub enum RetentionMode {
     RemoveFinished,
 }
 
+/// How a worker finishes a run of a task
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Finish<'a> {
+    /// Sets the task's state to `FangTaskState::Finished`
+    Finished,
+    /// Sets the task's state to `FangTaskState::Failed` with the run's error
+    Failed { error_message: &'a str },
+    /// Schedules another run of the task after `backoff_seconds`
+    Retried {
+        backoff_seconds: u32,
+        error_message: &'a str,
+    },
+    /// Removes the task
+    Removed,
+}
+
 /// Configuration parameters for putting workers to sleep
 /// while they don't have any tasks to execute
 #[derive(Clone, Debug, TypedBuilder)]

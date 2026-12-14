@@ -416,6 +416,22 @@ let sleep_params = SleepParams {
 
 Set sleep params with worker pools `TypeBuilder` in both modules.
 
+### Recovering tasks from stopped workers
+
+A task stays `in_progress` if its worker stops while running it, for example when the process exits during a deploy. Set a `lease` on `WorkerPool` or `AsyncWorkerPool` to run such a task again:
+
+```rust
+let mut pool: AsyncWorkerPool<AsyncQueue> = AsyncWorkerPool::builder()
+        .number_of_workers(max_pool_size)
+        .queue(queue.clone())
+        .lease(Duration::from_secs(60))
+        .build();
+```
+
+While a task runs, its worker refreshes the lease every third of the lease. A task whose lease expired is claimed again, and the claim counts as a retry, so a task that keeps stopping its worker ends up failed after `max_retries`. Use the same lease for every pool of a task type. By default there is no lease, and such a task stays `in_progress`.
+
+A worker finishes a run and queues a cron task's next run in one transaction. If that transaction fails, the run stays `in_progress` too, so with a lease a cron task isn't left without a next run.
+
 ## Contributing
 
 1. [Fork it!](https://github.com/ayrat555/fang/fork)

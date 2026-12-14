@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- claim a task in one atomic step in `AsyncQueue::fetch_and_touch_task`, and return the claim's database errors in both queues - [#165]
+- **breaking:** `Queue::fetch_task_query` returns a `Result` - [#165]
+- add a `lease` option to `AsyncWorkerPool` and `WorkerPool`, so a task left `in_progress` by a stopped worker is claimed again as a retry - [#167]
+- **breaking:** `AsyncQueueable::fetch_and_touch_task`, `Queueable::fetch_and_touch_task` and `Queue::fetch_and_touch_query` take a `lease`, both queue traits have a new `refresh_lease` method, and `QueueError` has a new `TimeError` variant - [#167]
+- finish a run and queue a cron task's next run in one transaction, through a new `finish_task` method on both queue traits - [#168]
+
+[#165]: https://github.com/ayrat555/fang/issues/165
+[#167]: https://github.com/ayrat555/fang/issues/167
+[#168]: https://github.com/ayrat555/fang/issues/168
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]

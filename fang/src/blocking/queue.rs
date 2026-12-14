@@ -5,6 +5,7 @@ use crate::postgres_schema::fang_tasks;
 use crate::runnable::Runnable;
 use crate::CronError;
 use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use chrono::DateTime;
@@ -25,6 +26,8 @@ use thiserror::Error;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
+#[cfg(test)]
+use diesel::connection::SimpleConnection;
 #[cfg(test)]
 use dotenvy::dotenv;
 #[cfg(test)]
@@ -55,6 +58,8 @@ pub enum QueueError {
     CronError(#[from] CronError),
     #[error("Can not perform this operation if task is not uniq, please check its definition in impl Runnable")]
     TaskNotUniqError,
+    #[error("Can not convert `std::time::Duration` to `chrono::Duration`")]
+    TimeError,
 }
 
 impl From<cron::error::Error> for QueueError {
@@ -69,7 +74,14 @@ impl From<cron::error::Error> for QueueError {
 pub trait Queueable {
     /// This method should retrieve one task of the `task_type` type. After fetching it should update the state
     /// of the task to `FangTaskState::InProgress`.
-    fn fetch_and_touch_task(&self, task_type: String) -> Result<Option<Task>, QueueError>;
+    ///
+    /// With a `lease`, it also retrieves a `FangTaskState::InProgress` task whose lease wasn't refreshed
+    /// for that long, because its worker stopped, and counts the claim as a retry.
+    fn fetch_and_touch_task(
+        &self,
+        task_type: String,
+        lease: Option<std::time::Duration>,
+    ) -> Result<Option<Task>, QueueError>;
 
     /// Enqueue a task to the queue, The task will be executed as soon as possible by the worker of the same type
     /// created by an `WorkerPool`.
@@ -110,6 +122,44 @@ pub trait Queueable {
         backoff_in_seconds: u32,
         error: &str,
     ) -> Result<Task, QueueError>;
+
+    /// Restarts the lease of a `FangTaskState::InProgress` task, so no other worker claims it while it runs.
+    fn refresh_lease(&self, task: &Task) -> Result<(), QueueError>;
+
+    /// Finishes a run of `task` as `finish` says and, with `next`, schedules it like `schedule_task`.
+    ///
+    /// This default makes the two calls separately. `Queue` makes them in one transaction, so a run
+    /// is never finished without its next run scheduled.
+    fn finish_task(
+        &self,
+        task: &Task,
+        finish: Finish<'_>,
+        next: Option<&dyn Runnable>,
+    ) -> Result<(), QueueError> {
+        match finish {
+            Finish::Finished => {
+                self.update_task_state(task, FangTaskState::Finished)?;
+            }
+            Finish::Failed { error_message } => {
+                self.fail_task(task, error_message)?;
+            }
+            Finish::Retried {
+                backoff_seconds,
+                error_message,
+            } => {
+                self.schedule_retry(task, backoff_seconds, error_message)?;
+            }
+            Finish::Removed => {
+                self.remove_task(&task.id)?;
+            }
+        }
+
+        if let Some(next) = next {
+            self.schedule_task(next)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// An async queue that can be used to enqueue tasks.
@@ -138,10 +188,14 @@ pub struct Queue {
 }
 
 impl Queueable for Queue {
-    fn fetch_and_touch_task(&self, task_type: String) -> Result<Option<Task>, QueueError> {
+    fn fetch_and_touch_task(
+        &self,
+        task_type: String,
+        lease: Option<std::time::Duration>,
+    ) -> Result<Option<Task>, QueueError> {
         let mut connection = self.get_connection()?;
 
-        Self::fetch_and_touch_query(&mut connection, task_type)
+        Self::fetch_and_touch_query(&mut connection, task_type, lease)
     }
 
     fn insert_task(&self, params: &dyn Runnable) -> Result<Task, QueueError> {
@@ -219,6 +273,47 @@ impl Queueable for Queue {
 
         Self::schedule_retry_query(&mut connection, task, backoff_seconds, error)
     }
+
+    fn refresh_lease(&self, task: &Task) -> Result<(), QueueError> {
+        let mut connection = self.get_connection()?;
+
+        Self::refresh_lease_query(&mut connection, task)
+    }
+
+    fn finish_task(
+        &self,
+        task: &Task,
+        finish: Finish<'_>,
+        next: Option<&dyn Runnable>,
+    ) -> Result<(), QueueError> {
+        let mut connection = self.get_connection()?;
+
+        connection.transaction::<(), QueueError, _>(|conn| {
+            match finish {
+                Finish::Finished => {
+                    Self::update_task_state_query(conn, task, FangTaskState::Finished)?;
+                }
+                Finish::Failed { error_message } => {
+                    Self::fail_task_query(conn, task, error_message)?;
+                }
+                Finish::Retried {
+                    backoff_seconds,
+                    error_message,
+                } => {
+                    Self::schedule_retry_query(conn, task, backoff_seconds, error_message)?;
+                }
+                Finish::Removed => {
+                    Self::remove_task_query(conn, &task.id)?;
+                }
+            }
+
+            if let Some(next) = next {
+                Self::schedule_task_query(conn, next)?;
+            }
+
+            Ok(())
+        })
+    }
 }
 
 impl Queue {
@@ -232,6 +327,20 @@ impl Queue {
             .expect("Could not begin test transaction");
 
         Self::builder().connection_pool(pool).build()
+    }
+
+    /// Makes the DB refuse every new task, so a test can fail an insert inside a transaction
+    #[cfg(test)]
+    pub fn refuse_inserts(&self) {
+        self.get_connection()
+            .unwrap()
+            .batch_execute(
+                "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'insert refused'; END $$; \
+                 CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+            )
+            .unwrap();
     }
 
     /// Connect to the db if not connected
@@ -316,26 +425,31 @@ impl Queue {
         }
     }
 
-    pub fn fetch_task_query(connection: &mut PgConnection, task_type: String) -> Option<Task> {
-        Self::fetch_task_of_type_query(connection, &task_type)
+    pub fn fetch_task_query(
+        connection: &mut PgConnection,
+        task_type: String,
+    ) -> Result<Option<Task>, QueueError> {
+        Self::fetch_task_of_type_query(connection, &task_type, None)
     }
 
     pub fn fetch_and_touch_query(
         connection: &mut PgConnection,
         task_type: String,
+        lease: Option<std::time::Duration>,
     ) -> Result<Option<Task>, QueueError> {
+        let stale_before = lease
+            .map(|lease| Duration::from_std(lease).map(|lease| Self::current_time() - lease))
+            .transpose()
+            .map_err(|_| QueueError::TimeError)?;
+
         connection.transaction::<Option<Task>, QueueError, _>(|conn| {
-            let found_task = Self::fetch_task_query(conn, task_type);
+            let found_task = Self::fetch_task_of_type_query(conn, &task_type, stale_before)?;
 
             if found_task.is_none() {
                 return Ok(None);
             }
 
-            match Self::update_task_state_query(
-                conn,
-                &found_task.unwrap(),
-                FangTaskState::InProgress,
-            ) {
+            match Self::claim_task_query(conn, &found_task.unwrap()) {
                 Ok(updated_task) => Ok(Some(updated_task)),
                 Err(err) => Err(err),
             }
@@ -392,6 +506,38 @@ impl Queue {
         Ok(diesel::delete(query).execute(connection)?)
     }
 
+    /// Marks a task `in_progress`. Claiming it back after an expired lease counts as a retry.
+    fn claim_task_query(connection: &mut PgConnection, task: &Task) -> Result<Task, QueueError> {
+        let retries = if task.state == FangTaskState::InProgress {
+            task.retries + 1
+        } else {
+            task.retries
+        };
+
+        Ok(diesel::update(task)
+            .set((
+                fang_tasks::state.eq(FangTaskState::InProgress),
+                fang_tasks::updated_at.eq(Self::current_time()),
+                fang_tasks::retries.eq(retries),
+            ))
+            .get_result::<Task>(connection)?)
+    }
+
+    pub fn refresh_lease_query(
+        connection: &mut PgConnection,
+        task: &Task,
+    ) -> Result<(), QueueError> {
+        diesel::update(
+            fang_tasks::table
+                .filter(fang_tasks::id.eq(task.id))
+                .filter(fang_tasks::state.eq(FangTaskState::InProgress)),
+        )
+        .set(fang_tasks::updated_at.eq(Self::current_time()))
+        .execute(connection)?;
+
+        Ok(())
+    }
+
     pub fn update_task_state_query(
         connection: &mut PgConnection,
         task: &Task,
@@ -437,18 +583,28 @@ impl Queue {
             .unwrap()
     }
 
-    fn fetch_task_of_type_query(connection: &mut PgConnection, task_type: &str) -> Option<Task> {
-        fang_tasks::table
+    fn fetch_task_of_type_query(
+        connection: &mut PgConnection,
+        task_type: &str,
+        stale_before: Option<DateTime<Utc>>,
+    ) -> Result<Option<Task>, QueueError> {
+        Ok(fang_tasks::table
             .order(fang_tasks::created_at.asc())
             .order(fang_tasks::scheduled_at.asc())
             .limit(1)
-            .filter(fang_tasks::scheduled_at.le(Utc::now()))
-            .filter(fang_tasks::state.eq_any(vec![FangTaskState::New, FangTaskState::Retried]))
+            .filter(
+                fang_tasks::scheduled_at
+                    .le(Utc::now())
+                    .and(fang_tasks::state.eq_any(vec![FangTaskState::New, FangTaskState::Retried]))
+                    .or(fang_tasks::state
+                        .eq_any(vec![FangTaskState::InProgress])
+                        .and(fang_tasks::updated_at.nullable().lt(stale_before))),
+            )
             .filter(fang_tasks::task_type.eq(task_type))
             .for_update()
             .skip_locked()
             .get_result::<Task>(connection)
-            .ok()
+            .optional()?)
     }
 
     fn find_task_by_uniq_hash_query(

@@ -13,13 +13,14 @@ const REMOVE_TASK_BY_METADATA_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/remove_task_by_metadata.sql");
 const REMOVE_TASKS_TYPE_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/remove_tasks_type.sql");
-const FETCH_TASK_TYPE_QUERY_POSTGRES: &str =
-    include_str!("../queries_postgres/fetch_task_type.sql");
+const FETCH_AND_TOUCH_TASK_QUERY_POSTGRES: &str =
+    include_str!("../queries_postgres/fetch_and_touch_task.sql");
 const FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_id.sql");
 const RETRY_TASK_QUERY_POSTGRES: &str = include_str!("../queries_postgres/retry_task.sql");
+const REFRESH_LEASE_QUERY_POSTGRES: &str = include_str!("../queries_postgres/refresh_lease.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXPg {}
@@ -28,7 +29,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use sqlx::postgres::PgRow;
 use sqlx::FromRow;
-use sqlx::Pool;
+use sqlx::PgConnection;
 use sqlx::Postgres;
 use sqlx::Row;
 use uuid::Uuid;
@@ -87,14 +88,14 @@ impl FangQueryable<Postgres> for BackendSqlXPg {}
 impl BackendSqlXPg {
     pub(super) async fn execute_query(
         query: SqlXQuery,
-        pool: &Pool<Postgres>,
+        conn: &mut PgConnection,
         params: QueryParams<'_>,
     ) -> Result<Res, AsyncQueueError> {
         match query {
             Q::InsertTask => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::insert_task(
                     INSERT_TASK_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -104,7 +105,7 @@ impl BackendSqlXPg {
             Q::UpdateTaskState => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::update_task_state(
                     UPDATE_TASK_STATE_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -113,7 +114,7 @@ impl BackendSqlXPg {
             Q::FailTask => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::fail_task(
                     FAIL_TASK_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -123,7 +124,7 @@ impl BackendSqlXPg {
             Q::RemoveAllTask => {
                 let affected_rows = <BackendSqlXPg as FangQueryable<Postgres>>::remove_all_task(
                     REMOVE_ALL_TASK_QUERY_POSTGRES,
-                    pool,
+                    conn,
                 )
                 .await?;
 
@@ -133,7 +134,7 @@ impl BackendSqlXPg {
                 let affected_rows =
                     <BackendSqlXPg as FangQueryable<Postgres>>::remove_all_scheduled_tasks(
                         REMOVE_ALL_SCHEDULED_TASK_QUERY_POSTGRES,
-                        pool,
+                        conn,
                     )
                     .await?;
 
@@ -142,7 +143,7 @@ impl BackendSqlXPg {
             Q::RemoveTask => {
                 let affected_rows = <BackendSqlXPg as FangQueryable<Postgres>>::remove_task(
                     REMOVE_TASK_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -153,7 +154,7 @@ impl BackendSqlXPg {
                 let affected_rows =
                     <BackendSqlXPg as FangQueryable<Postgres>>::remove_task_by_metadata(
                         REMOVE_TASK_BY_METADATA_QUERY_POSTGRES,
-                        pool,
+                        conn,
                         params,
                     )
                     .await?;
@@ -163,26 +164,26 @@ impl BackendSqlXPg {
             Q::RemoveTaskType => {
                 let affected_rows = <BackendSqlXPg as FangQueryable<Postgres>>::remove_task_type(
                     REMOVE_TASKS_TYPE_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXPg as FangQueryable<Postgres>>::fetch_task_type(
-                    FETCH_TASK_TYPE_QUERY_POSTGRES,
-                    pool,
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXPg as FangQueryable<Postgres>>::fetch_and_touch_task(
+                    FETCH_AND_TOUCH_TASK_QUERY_POSTGRES,
+                    conn,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::find_task_by_id(
                     FIND_TASK_BY_ID_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -191,7 +192,7 @@ impl BackendSqlXPg {
             Q::RetryTask => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::retry_task(
                     RETRY_TASK_QUERY_POSTGRES,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -204,12 +205,22 @@ impl BackendSqlXPg {
                         FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES,
                         INSERT_TASK_UNIQ_QUERY_POSTGRES,
                     ),
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXPg as FangQueryable<Postgres>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_POSTGRES,
+                    conn,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }

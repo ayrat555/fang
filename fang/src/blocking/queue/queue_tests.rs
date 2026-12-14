@@ -79,6 +79,7 @@ impl Runnable for ScheduledPepeTask {
 /// + `$q`: Full path to type that implements `Queueable`
 /// + `$e`: An expression that returns a value of `$q` suitable for testing.
 ///   + Multiple values returned by `$e` must be able to be interacted with concurrently without interfering with each other.
+///   + `$q` must have a `refuse_inserts` method that makes its storage refuse every new task.
 macro_rules! test_queue {
     ($mod:ident, $q:ty, $e:expr) => {
         mod $mod {
@@ -89,6 +90,7 @@ macro_rules! test_queue {
             use $crate::queue::Queueable;
             use $crate::runnable::COMMON_TYPE;
             use $crate::FangTaskState;
+            use $crate::Finish;
 
             #[test]
             fn insert_task_test() {
@@ -119,7 +121,7 @@ macro_rules! test_queue {
                 let _task2 = queue.insert_task(&task2).unwrap();
 
                 let found_task = queue
-                    .fetch_and_touch_task(COMMON_TYPE.to_string())
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
                     .unwrap()
                     .unwrap();
 
@@ -180,7 +182,7 @@ macro_rules! test_queue {
                 let task = queue.insert_task(&task).unwrap();
 
                 let found_task = queue
-                    .fetch_and_touch_task(COMMON_TYPE.to_string())
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
                     .unwrap()
                     .unwrap();
 
@@ -198,7 +200,9 @@ macro_rules! test_queue {
             fn fetch_and_touch_returns_none() {
                 let queue: $q = $e;
 
-                let found_task = queue.fetch_and_touch_task(COMMON_TYPE.to_string()).unwrap();
+                let found_task = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                    .unwrap();
 
                 assert_eq!(None, found_task);
             }
@@ -332,6 +336,149 @@ macro_rules! test_queue {
                 assert!(queue.find_task_by_id(&task1.id).is_none());
                 assert!(queue.find_task_by_id(&task2.id).is_some());
                 assert!(queue.find_task_by_id(&task3.id).is_some());
+            }
+
+            #[test]
+            fn an_expired_lease_is_claimed_again_as_a_retry() {
+                let queue: $q = $e;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                let task = queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                        .unwrap()
+                );
+
+                std::thread::sleep(std::time::Duration::from_secs(2));
+
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                        .unwrap()
+                );
+                let recovered = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(task.id, recovered.id);
+                assert_eq!(FangTaskState::InProgress, recovered.state);
+                assert_eq!(1, recovered.retries);
+            }
+
+            #[test]
+            fn a_refreshed_lease_is_not_claimed_again() {
+                let queue: $q = $e;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                let claimed = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                queue.refresh_lease(&claimed).unwrap();
+
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                        .unwrap()
+                );
+            }
+
+            #[test]
+            fn finish_task_finishes_the_run_as_told() {
+                let queue: $q = $e;
+
+                let finishes = [
+                    (Finish::Finished, Some(FangTaskState::Finished)),
+                    (
+                        Finish::Failed {
+                            error_message: "failed",
+                        },
+                        Some(FangTaskState::Failed),
+                    ),
+                    (
+                        Finish::Retried {
+                            backoff_seconds: 60,
+                            error_message: "failed",
+                        },
+                        Some(FangTaskState::Retried),
+                    ),
+                    (Finish::Removed, None),
+                ];
+
+                for (number, (finish, state)) in (0..).zip(finishes) {
+                    let task = queue.insert_task(&PepeTask { number }).unwrap();
+                    let claimed = queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(task.id, claimed.id);
+
+                    queue.finish_task(&claimed, finish, None).unwrap();
+
+                    let finished = queue.find_task_by_id(&task.id);
+                    assert_eq!(state, finished.map(|task| task.state));
+                }
+            }
+
+            #[test]
+            fn finish_task_schedules_the_next_run() {
+                let queue: $q = $e;
+
+                let task = queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                let claimed = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                    .unwrap()
+                    .unwrap();
+                let next = ScheduledPepeTask {
+                    number: 11,
+                    datetime: (Utc::now() + Duration::seconds(60))
+                        .round_subsecs(0)
+                        .to_string(),
+                };
+
+                queue
+                    .finish_task(&claimed, Finish::Finished, Some(&next))
+                    .unwrap();
+
+                let finished = queue.find_task_by_id(&task.id).unwrap();
+                assert_eq!(FangTaskState::Finished, finished.state);
+                assert_eq!(1, queue.remove_all_scheduled_tasks().unwrap());
+            }
+
+            #[test]
+            fn a_run_whose_next_run_is_refused_stays_in_progress() {
+                let queue: $q = $e;
+
+                let task = queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                let claimed = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                    .unwrap()
+                    .unwrap();
+                let next = ScheduledPepeTask {
+                    number: 11,
+                    datetime: (Utc::now() + Duration::seconds(60))
+                        .round_subsecs(0)
+                        .to_string(),
+                };
+                queue.refuse_inserts();
+
+                assert!(queue
+                    .finish_task(&claimed, Finish::Finished, Some(&next))
+                    .is_err());
+
+                let unfinished = queue.find_task_by_id(&task.id).unwrap();
+                assert_eq!(FangTaskState::InProgress, unfinished.state);
             }
         }
     };

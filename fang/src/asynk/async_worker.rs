@@ -2,11 +2,12 @@ use crate::asynk::async_queue::AsyncQueueable;
 use crate::asynk::async_queue::DEFAULT_TASK_TYPE;
 use crate::asynk::async_runnable::AsyncRunnable;
 use crate::FangError;
-use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
 use log::error;
+use std::time::Duration;
 use typed_builder::TypedBuilder;
 
 /// it executes tasks only of task_type type, it sleeps when there are no tasks in the queue
@@ -23,6 +24,9 @@ where
     pub sleep_params: SleepParams,
     #[builder(default, setter(into))]
     pub retention_mode: RetentionMode,
+    /// See `AsyncWorkerPool::lease`
+    #[builder(default, setter(into))]
+    pub lease: Option<Duration>,
 }
 
 impl<AQueue> AsyncWorker<AQueue>
@@ -30,57 +34,73 @@ where
     AQueue: AsyncQueueable + Clone + Sync + 'static,
 {
     async fn run(&self, task: &Task, runnable: &dyn AsyncRunnable) -> Result<(), FangError> {
-        let result = runnable.run(&self.queue).await;
-
-        match result {
-            Ok(_) => self.finalize_task(task, &result).await?,
-
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
-
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)
-                        .await?;
-                } else {
-                    self.finalize_task(task, &result).await?;
-                }
+        // Only a claim after an expired lease takes retries past `max_retries`
+        let result = if task.retries > runnable.max_retries() {
+            Err(FangError {
+                description: "Its lease expired with no retries left".to_string(),
+            })
+        } else {
+            match self.lease {
+                Some(lease) => self.run_with_lease(task, runnable, lease).await,
+                None => runnable.run(&self.queue).await,
             }
-        }
+        };
+
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
+            },
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
+            },
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
+            },
+        };
+
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next).await?;
 
         Ok(())
     }
 
-    async fn finalize_task(
+    /// Refreshes the task's lease several times per lease while it runs
+    async fn run_with_lease(
         &self,
         task: &Task,
-        result: &Result<(), FangError>,
+        runnable: &dyn AsyncRunnable,
+        lease: Duration,
     ) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => match result {
-                Ok(_) => {
-                    self.queue
-                        .update_task_state(task, FangTaskState::Finished)
-                        .await?;
+        let refreshes = async {
+            let mut interval = tokio::time::interval(lease / 3);
+            // The claim started the lease
+            interval.tick().await;
+
+            loop {
+                interval.tick().await;
+
+                if let Err(error) = self.queue.refresh_lease(task).await {
+                    error!(
+                        "Failed to refresh the lease of task {}: {:?}",
+                        task.id, error
+                    );
                 }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
-            },
-            RetentionMode::RemoveAll => {
-                self.queue.remove_task(&task.id).await?;
             }
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
-            },
         };
 
-        Ok(())
+        tokio::select! {
+            result = runnable.run(&self.queue) => result,
+            _ = refreshes => unreachable!("the refreshes never end"),
+        }
     }
 
     async fn sleep(&mut self) {
@@ -94,25 +114,17 @@ where
             //fetch task
             match self
                 .queue
-                .fetch_and_touch_task(Some(self.task_type.clone()))
+                .fetch_and_touch_task(Some(self.task_type.clone()), self.lease)
                 .await
             {
                 Ok(Some(task)) => {
                     let actual_task: Box<dyn AsyncRunnable> =
                         serde_json::from_value(task.metadata.clone())?;
 
-                    let cron = actual_task.cron();
-
                     self.sleep_params.maybe_reset_sleep_period();
 
                     // run scheduled task
                     self.run(&task, &*actual_task).await?;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = cron {
-                        // program task
-                        self.queue.schedule_task(&*actual_task).await?;
-                    }
                 }
                 Ok(None) => {
                     self.sleep().await;
@@ -146,58 +158,29 @@ impl<'a> AsyncWorkerTest<'a> {
     pub async fn run(&self, task: &Task, runnable: &dyn AsyncRunnable) -> Result<(), FangError> {
         let result = runnable.run(self.queue).await;
 
-        match result {
-            Ok(_) => self.finalize_task(task, &result).await?,
-
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
-
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)
-                        .await?;
-                } else {
-                    self.finalize_task(task, &result).await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn finalize_task(
-        &self,
-        task: &Task,
-        result: &Result<(), FangError>,
-    ) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => match result {
-                Ok(_) => {
-                    self.queue
-                        .update_task_state(task, FangTaskState::Finished)
-                        .await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
             },
-            RetentionMode::RemoveAll => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(_error) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
             },
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
             },
         };
+
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next).await?;
 
         Ok(())
     }
@@ -213,7 +196,7 @@ impl<'a> AsyncWorkerTest<'a> {
         loop {
             match self
                 .queue
-                .fetch_and_touch_task(Some(self.task_type.clone()))
+                .fetch_and_touch_task(Some(self.task_type.clone()), None)
                 .await
             {
                 Ok(Some(task)) => {
@@ -224,12 +207,6 @@ impl<'a> AsyncWorkerTest<'a> {
                     // run scheduled task
                     self.run(&task, &*actual_task).await?;
                     number_runned += 1;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task).await?;
-                    }
                 }
                 Ok(None) => {
                     return Ok(number_runned);
@@ -246,6 +223,7 @@ impl<'a> AsyncWorkerTest<'a> {
 
 #[cfg(test)]
 mod async_worker_tests {
+    use super::AsyncWorker;
     use super::AsyncWorkerTest;
     use crate::asynk::async_queue::AsyncQueue;
     use crate::asynk::async_queue::AsyncQueueable;
@@ -546,13 +524,13 @@ mod async_worker_tests {
 
         worker.run_tasks_until_none().await.unwrap();
         let task = test
-            .fetch_and_touch_task(Some("type1".to_string()))
+            .fetch_and_touch_task(Some("type1".to_string()), None)
             .await
             .unwrap();
         assert_eq!(None, task);
 
         let task2 = test
-            .fetch_and_touch_task(Some("type2".to_string()))
+            .fetch_and_touch_task(Some("type2".to_string()), None)
             .await
             .unwrap()
             .unwrap();
@@ -561,6 +539,88 @@ mod async_worker_tests {
 
     async fn insert_task(test: &mut AsyncQueue, task: &dyn AsyncRunnable) -> Task {
         test.insert_task(task).await.unwrap()
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct SlowTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for SlowTask {
+        async fn run(&self, _queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            Ok(())
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct NoRetriesTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for NoRetriesTask {
+        async fn run(&self, _queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn max_retries(&self) -> i32 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worker_refreshes_the_lease_of_a_running_task() {
+        let mut test = AsyncQueue::test_postgres().await;
+        let lease = std::time::Duration::from_secs(1);
+
+        insert_task(&mut test, &SlowTask { number: 1 }).await;
+
+        let mut worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .lease(lease)
+            .build();
+        let running = tokio::spawn(async move { worker.run_tasks().await });
+
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let claimed_again = test.fetch_and_touch_task(None, Some(lease)).await.unwrap();
+        running.abort();
+
+        assert_eq!(None, claimed_again, "the running task's lease expired");
+    }
+
+    #[tokio::test]
+    async fn a_task_whose_lease_expired_with_no_retries_left_is_failed() {
+        let mut test = AsyncQueue::test_postgres().await;
+        let lease = std::time::Duration::from_secs(1);
+
+        let task = insert_task(&mut test, &NoRetriesTask { number: 1 }).await;
+
+        // A worker that stops after this claim
+        test.fetch_and_touch_task(None, Some(lease))
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        let mut worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .retention_mode(RetentionMode::KeepAll)
+            .lease(lease)
+            .build();
+        let running =
+            tokio::time::timeout(std::time::Duration::from_secs(1), worker.run_tasks()).await;
+
+        assert!(running.is_err(), "the worker stopped: {running:?}");
+        let failed = test.find_task_by_id(&task.id).await.unwrap();
+        assert_eq!(FangTaskState::Failed, failed.state);
+        assert_eq!(
+            Some("Its lease expired with no retries left".to_string()),
+            failed.error_message
+        );
     }
 
     #[tokio::test]
@@ -586,9 +646,51 @@ mod async_worker_tests {
         //assert_eq!(n, 1u32);
 
         let task = test
-            .fetch_and_touch_task(Some("type1".to_string()))
+            .fetch_and_touch_task(Some("type1".to_string()), None)
             .await
             .unwrap();
         assert_eq!(None, task);
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct EveryMinuteTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for EveryMinuteTask {
+        async fn run(&self, _queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn cron(&self) -> Option<Scheduled> {
+            Some(Scheduled::CronPattern("0 * * * * * *".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cron_task_queues_its_next_run_as_it_finishes() {
+        let mut test = AsyncQueue::test_postgres().await;
+
+        let task = insert_task(&mut test, &EveryMinuteTask { number: 1 }).await;
+        let claimed = test
+            .fetch_and_touch_task(None, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .retention_mode(RetentionMode::KeepAll)
+            .build();
+        worker
+            .run(&claimed, &EveryMinuteTask { number: 1 })
+            .await
+            .unwrap();
+
+        let finished = test.find_task_by_id(&task.id).await.unwrap();
+        assert_eq!(FangTaskState::Finished, finished.state);
+        assert_eq!(1, test.remove_all_scheduled_tasks().await.unwrap());
     }
 }

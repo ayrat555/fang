@@ -5,6 +5,7 @@ use crate::FangError;
 use crate::{RetentionMode, SleepParams};
 use async_recursion::async_recursion;
 use log::error;
+use std::time::Duration;
 use tokio::task::JoinHandle;
 use typed_builder::TypedBuilder;
 
@@ -28,6 +29,11 @@ where
     /// The type of tasks that will be executed by `AsyncWorkerPool`.
     #[builder(default=DEFAULT_TASK_TYPE.to_string(), setter(into))]
     pub task_type: String,
+    /// How long a running task's lease lasts. A worker refreshes it every third of the lease while the
+    /// task runs, and a task whose lease expired, because its worker stopped, is claimed again as a
+    /// retry. Every pool of a task type should use the same lease. `None` never claims a task again.
+    #[builder(default, setter(into))]
+    pub lease: Option<Duration>,
 }
 
 impl<AQueue> AsyncWorkerPool<AQueue>
@@ -51,6 +57,7 @@ where
             pool.sleep_params.clone(),
             pool.retention_mode.clone(),
             pool.task_type.clone(),
+            pool.lease,
         )
         .await;
 
@@ -68,9 +75,10 @@ where
         sleep_params: SleepParams,
         retention_mode: RetentionMode,
         task_type: String,
+        lease: Option<Duration>,
     ) -> JoinHandle<Result<(), FangError>> {
         tokio::spawn(async move {
-            Self::run_worker(queue, sleep_params, retention_mode, task_type).await
+            Self::run_worker(queue, sleep_params, retention_mode, task_type, lease).await
         })
     }
     async fn run_worker(
@@ -78,12 +86,14 @@ where
         sleep_params: SleepParams,
         retention_mode: RetentionMode,
         task_type: String,
+        lease: Option<Duration>,
     ) -> Result<(), FangError> {
         let mut worker: AsyncWorker<AQueue> = AsyncWorker::builder()
             .queue(queue)
             .sleep_params(sleep_params)
             .retention_mode(retention_mode)
             .task_type(task_type)
+            .lease(lease)
             .build();
 
         worker.run_tasks().await

@@ -2,12 +2,15 @@ use crate::queue::Queueable;
 use crate::runnable::Runnable;
 use crate::runnable::COMMON_TYPE;
 use crate::FangError;
-use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
 use log::error;
+use std::sync::mpsc;
+use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
+use std::time::Duration;
 use typed_builder::TypedBuilder;
 
 /// A executioner of tasks, it executes tasks only of one given task_type, it sleeps when they are
@@ -25,6 +28,9 @@ where
     pub sleep_params: SleepParams,
     #[builder(default, setter(into))]
     pub retention_mode: RetentionMode,
+    /// See `WorkerPool::lease`
+    #[builder(default, setter(into))]
+    pub lease: Option<Duration>,
 }
 
 impl<BQueue> Worker<BQueue>
@@ -33,41 +39,84 @@ where
 {
     pub fn run(&self, task: &Task) -> Result<(), FangError> {
         let runnable: Box<dyn Runnable> = serde_json::from_value(task.metadata.clone()).unwrap();
-        let result = runnable.run(&self.queue);
 
-        match result {
-            Ok(_) => self.finalize_task(task, &result)?,
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
-
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)?;
-                } else {
-                    self.finalize_task(task, &result)?;
-                }
+        // Only a claim after an expired lease takes retries past `max_retries`
+        let result = if task.retries > runnable.max_retries() {
+            Err(FangError {
+                description: "Its lease expired with no retries left".to_string(),
+            })
+        } else {
+            match self.lease {
+                Some(lease) => self.run_with_lease(task, &*runnable, lease),
+                None => runnable.run(&self.queue),
             }
-        }
+        };
+
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
+            },
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
+            },
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
+            },
+        };
+
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(&*runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next)?;
 
         Ok(())
     }
 
+    /// Refreshes the task's lease several times per lease while it runs
+    fn run_with_lease(
+        &self,
+        task: &Task,
+        runnable: &dyn Runnable,
+        lease: Duration,
+    ) -> Result<(), FangError> {
+        let (finished, refreshes) = mpsc::channel::<()>();
+
+        thread::scope(|scope| {
+            // Stops once `finished` drops, including when the task panics
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = refreshes.recv_timeout(lease / 3) {
+                    if let Err(error) = self.queue.refresh_lease(task) {
+                        error!(
+                            "Failed to refresh the lease of task {}: {:?}",
+                            task.id, error
+                        );
+                    }
+                }
+            });
+
+            let result = runnable.run(&self.queue);
+            drop(finished);
+            result
+        })
+    }
+
     pub(crate) fn run_tasks(&mut self) -> Result<(), FangError> {
         loop {
-            match self.queue.fetch_and_touch_task(self.task_type.clone()) {
+            match self
+                .queue
+                .fetch_and_touch_task(self.task_type.clone(), self.lease)
+            {
                 Ok(Some(task)) => {
-                    let actual_task: Box<dyn Runnable> =
-                        serde_json::from_value(task.metadata.clone()).unwrap();
-
                     self.maybe_reset_sleep_period();
 
                     self.run(&task)?;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task)?;
-                    }
                 }
                 Ok(None) => {
                     self.sleep();
@@ -87,20 +136,15 @@ where
         let mut number_of_task_run = 0u32;
 
         loop {
-            match self.queue.fetch_and_touch_task(self.task_type.clone()) {
+            match self
+                .queue
+                .fetch_and_touch_task(self.task_type.clone(), self.lease)
+            {
                 Ok(Some(task)) => {
-                    let actual_task: Box<dyn Runnable> =
-                        serde_json::from_value(task.metadata.clone()).unwrap();
-
                     self.maybe_reset_sleep_period();
 
                     self.run(&task)?;
                     number_of_task_run += 1;
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task)?;
-                    }
                 }
                 Ok(None) => {
                     return Ok(number_of_task_run);
@@ -122,33 +166,6 @@ where
         self.sleep_params.maybe_increase_sleep_period();
 
         thread::sleep(self.sleep_params.sleep_period);
-    }
-
-    fn finalize_task(&self, task: &Task, result: &Result<(), FangError>) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => {
-                match result {
-                    Ok(_) => self
-                        .queue
-                        .update_task_state(task, FangTaskState::Finished)?,
-                    Err(error) => self.queue.fail_task(task, &error.description)?,
-                };
-            }
-
-            RetentionMode::RemoveAll => {
-                self.queue.remove_task(&task.id)?;
-            }
-
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id)?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description)?;
-                }
-            },
-        }
-        Ok(())
     }
 }
 
@@ -279,6 +296,112 @@ mod worker_tests {
             let cron = "0/1 * * * * * *".to_string();
             Some(Scheduled::CronPattern(cron))
         }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct SlowTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    impl Runnable for SlowTask {
+        fn run(&self, _queue: &dyn Queueable) -> Result<(), FangError> {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Ok(())
+        }
+
+        fn task_type(&self) -> String {
+            "slow_lease".to_string()
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct NoRetriesTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    impl Runnable for NoRetriesTask {
+        fn run(&self, _queue: &dyn Queueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn task_type(&self) -> String {
+            "no_retries_lease".to_string()
+        }
+
+        fn max_retries(&self) -> i32 {
+            0
+        }
+    }
+
+    // Worker tests has to commit because the worker operations commits
+    #[test]
+    #[ignore]
+    fn a_worker_refreshes_the_lease_of_a_running_task() {
+        let lease = std::time::Duration::from_secs(1);
+        let queue = Queue::builder()
+            .connection_pool(Queue::connection_pool(3))
+            .build();
+
+        queue.insert_task(&SlowTask { number: 1 }).unwrap();
+
+        let mut worker = Worker::<Queue>::builder()
+            .queue(queue.clone())
+            .task_type("slow_lease")
+            .lease(lease)
+            .build();
+
+        let claimed_again = std::thread::scope(|scope| {
+            let running = scope.spawn(|| worker.run_tasks_until_none());
+
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let claimed_again = queue
+                .fetch_and_touch_task("slow_lease".to_string(), Some(lease))
+                .unwrap();
+
+            running.join().unwrap().unwrap();
+            claimed_again
+        });
+
+        queue.remove_tasks_of_type("slow_lease").unwrap();
+
+        assert_eq!(None, claimed_again, "the running task's lease expired");
+    }
+
+    #[test]
+    #[ignore]
+    fn a_task_whose_lease_expired_with_no_retries_left_is_failed() {
+        let lease = std::time::Duration::from_secs(1);
+        let queue = Queue::builder()
+            .connection_pool(Queue::connection_pool(3))
+            .build();
+
+        let task = queue.insert_task(&NoRetriesTask { number: 1 }).unwrap();
+
+        // A worker that stops after this claim
+        queue
+            .fetch_and_touch_task("no_retries_lease".to_string(), Some(lease))
+            .unwrap()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+
+        let mut worker = Worker::<Queue>::builder()
+            .queue(queue.clone())
+            .task_type("no_retries_lease")
+            .retention_mode(RetentionMode::KeepAll)
+            .lease(lease)
+            .build();
+        worker.run_tasks_until_none().unwrap();
+
+        let failed = queue.find_task_by_id(&task.id).unwrap();
+        queue.remove_tasks_of_type("no_retries_lease").unwrap();
+
+        assert_eq!(FangTaskState::Failed, failed.state);
+        assert_eq!(
+            Some("Its lease expired with no retries left".to_string()),
+            failed.error_message
+        );
     }
 
     // Worker tests has to commit because the worker operations commits
@@ -455,11 +578,61 @@ mod worker_tests {
 
         //assert_eq!(n, 1u32);
 
-        let task = worker.queue.fetch_and_touch_task(task.task_type()).unwrap();
+        let task = worker
+            .queue
+            .fetch_and_touch_task(task.task_type(), None)
+            .unwrap();
         assert_eq!(None, task);
 
         let mut pooled_connection = worker.queue.connection_pool.get().unwrap();
 
         Queue::remove_tasks_of_type_query(&mut pooled_connection, "type_scheduled").unwrap();
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct EveryMinuteTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    impl Runnable for EveryMinuteTask {
+        fn run(&self, _queue: &dyn Queueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn task_type(&self) -> String {
+            "every_minute".to_string()
+        }
+
+        fn cron(&self) -> Option<Scheduled> {
+            Some(Scheduled::CronPattern("0 * * * * * *".to_string()))
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_cron_task_queues_its_next_run_as_it_finishes() {
+        let queue = Queue::builder()
+            .connection_pool(Queue::connection_pool(1))
+            .build();
+
+        let task = queue.insert_task(&EveryMinuteTask { number: 1 }).unwrap();
+        let claimed = queue
+            .fetch_and_touch_task("every_minute".to_string(), None)
+            .unwrap()
+            .unwrap();
+
+        let worker = Worker::<Queue>::builder()
+            .queue(queue.clone())
+            .task_type("every_minute")
+            .retention_mode(RetentionMode::KeepAll)
+            .build();
+        worker.run(&claimed).unwrap();
+
+        let finished = queue.find_task_by_id(&task.id).unwrap();
+        let runs = queue.remove_tasks_of_type("every_minute").unwrap();
+
+        assert_eq!(FangTaskState::Finished, finished.state);
+        assert_eq!(2, runs, "the finished run and its next run");
     }
 }

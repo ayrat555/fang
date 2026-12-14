@@ -14,14 +14,17 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_MYSQL: &str =
     include_str!("../queries_mysql/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_MYSQL: &str = include_str!("../queries_mysql/find_task_by_id.sql");
 const RETRY_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/retry_task.sql");
+const CLAIM_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/claim_task.sql");
+const REFRESH_LEASE_QUERY_MYSQL: &str = include_str!("../queries_mysql/refresh_lease.sql");
 
 use chrono::Duration;
 use chrono::{DateTime, Utc};
 use sqlx::mysql::MySqlQueryResult;
 use sqlx::mysql::MySqlRow;
+use sqlx::Connection;
 use sqlx::FromRow;
 use sqlx::MySql;
-use sqlx::Pool;
+use sqlx::MySqlConnection;
 use sqlx::Row;
 use uuid::Uuid;
 use SqlXQuery as Q;
@@ -75,9 +78,58 @@ impl<'a> FromRow<'a, MySqlRow> for Task {
 }
 
 impl FangQueryable<MySql> for BackendSqlXMySQL {
+    /// MySQL has no `UPDATE ... RETURNING`, so the select's row lock is held in a transaction until the update commits
+    async fn fetch_and_touch_task(
+        query: &str,
+        conn: &mut MySqlConnection,
+        params: QueryParams<'_>,
+    ) -> Result<Option<Task>, AsyncQueueError> {
+        let task_type = params.task_type.unwrap();
+
+        let now = Utc::now();
+
+        let mut transaction = conn.begin().await?;
+
+        let found: Option<Task> = sqlx::query_as(query)
+            .bind(task_type)
+            .bind(now)
+            .bind(params.lease.map(|lease| now - lease))
+            .fetch_optional(&mut *transaction)
+            .await?;
+
+        let task = match found {
+            Some(found) => {
+                let retries = if found.state == FangTaskState::InProgress {
+                    found.retries + 1
+                } else {
+                    found.retries
+                };
+
+                sqlx::query(CLAIM_TASK_QUERY_MYSQL)
+                    .bind(now)
+                    .bind(retries)
+                    .bind(found.id)
+                    .execute(&mut *transaction)
+                    .await?;
+
+                let task: Task = sqlx::query_as(FIND_TASK_BY_ID_QUERY_MYSQL)
+                    .bind(found.id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+
+                Some(task)
+            }
+            None => None,
+        };
+
+        transaction.commit().await?;
+
+        Ok(task)
+    }
+
     async fn insert_task(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -93,7 +145,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(metadata)
                 .bind(task_type)
                 .bind(scheduled_at)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -109,7 +161,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
             FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
+            conn,
             query_params,
         )
         .await?;
@@ -119,7 +171,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn update_task_state(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let updated_at = Utc::now();
@@ -133,7 +185,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(state_str)
                 .bind(updated_at)
                 .bind(uuid)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -149,7 +201,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
             FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
+            conn,
             query_params,
         )
         .await?;
@@ -159,7 +211,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn insert_task_uniq(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -181,7 +233,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(task_type)
                 .bind(uniq_hash)
                 .bind(scheduled_at)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -197,7 +249,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
             FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
+            conn,
             query_params,
         )
         .await?;
@@ -207,7 +259,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn fail_task(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let updated_at = Utc::now();
@@ -222,7 +274,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(error_message)
                 .bind(updated_at)
                 .bind(id)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -238,7 +290,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let failed_task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
             FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
+            conn,
             query_params,
         )
         .await?;
@@ -248,7 +300,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn retry_task(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let now = Utc::now();
@@ -268,7 +320,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(scheduled_at)
                 .bind(now)
                 .bind(uuid)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -284,7 +336,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let failed_task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
             FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
+            conn,
             query_params,
         )
         .await?;
@@ -294,18 +346,18 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn insert_task_if_not_exists(
         queries: (&str, &str),
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         match <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_uniq_hash(
-            queries.0, pool, &params,
+            queries.0, &mut *conn, &params,
         )
         .await
         {
             Some(task) => Ok(task),
             None => {
                 <BackendSqlXMySQL as FangQueryable<MySql>>::insert_task_uniq(
-                    queries.1, pool, params,
+                    queries.1, conn, params,
                 )
                 .await
             }
@@ -316,14 +368,14 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 impl BackendSqlXMySQL {
     pub(super) async fn execute_query(
         query: SqlXQuery,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Res, AsyncQueueError> {
         match query {
             Q::InsertTask => {
                 let task = <BackendSqlXMySQL as FangQueryable<MySql>>::insert_task(
                     INSERT_TASK_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -333,7 +385,7 @@ impl BackendSqlXMySQL {
             Q::UpdateTaskState => {
                 let task = <BackendSqlXMySQL as FangQueryable<MySql>>::update_task_state(
                     UPDATE_TASK_STATE_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -343,7 +395,7 @@ impl BackendSqlXMySQL {
             Q::FailTask => {
                 let task = <BackendSqlXMySQL as FangQueryable<MySql>>::fail_task(
                     FAIL_TASK_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -354,7 +406,7 @@ impl BackendSqlXMySQL {
             Q::RemoveAllTask => {
                 let affected_rows = <BackendSqlXMySQL as FangQueryable<MySql>>::remove_all_task(
                     REMOVE_ALL_TASK_QUERY_MYSQL,
-                    pool,
+                    conn,
                 )
                 .await?;
 
@@ -365,7 +417,7 @@ impl BackendSqlXMySQL {
                 let affected_rows =
                     <BackendSqlXMySQL as FangQueryable<MySql>>::remove_all_scheduled_tasks(
                         REMOVE_ALL_SCHEDULED_TASK_QUERY_MYSQL,
-                        pool,
+                        conn,
                     )
                     .await?;
 
@@ -375,7 +427,7 @@ impl BackendSqlXMySQL {
             Q::RemoveTask => {
                 let affected_rows = <BackendSqlXMySQL as FangQueryable<MySql>>::remove_task(
                     REMOVE_TASK_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -386,7 +438,7 @@ impl BackendSqlXMySQL {
                 let affected_rows =
                     <BackendSqlXMySQL as FangQueryable<MySql>>::remove_task_by_metadata(
                         REMOVE_TASK_BY_METADATA_QUERY_MYSQL,
-                        pool,
+                        conn,
                         params,
                     )
                     .await?;
@@ -396,26 +448,26 @@ impl BackendSqlXMySQL {
             Q::RemoveTaskType => {
                 let affected_rows = <BackendSqlXMySQL as FangQueryable<MySql>>::remove_task_type(
                     REMOVE_TASKS_TYPE_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXMySQL as FangQueryable<MySql>>::fetch_task_type(
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXMySQL as FangQueryable<MySql>>::fetch_and_touch_task(
                     FETCH_TASK_TYPE_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
                     FIND_TASK_BY_ID_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -425,7 +477,7 @@ impl BackendSqlXMySQL {
             Q::RetryTask => {
                 let task = <BackendSqlXMySQL as FangQueryable<MySql>>::retry_task(
                     RETRY_TASK_QUERY_MYSQL,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -438,12 +490,22 @@ impl BackendSqlXMySQL {
                         FIND_TASK_BY_UNIQ_HASH_QUERY_MYSQL,
                         INSERT_TASK_UNIQ_QUERY_MYSQL,
                     ),
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXMySQL as FangQueryable<MySql>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_MYSQL,
+                    conn,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }

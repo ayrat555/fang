@@ -11,11 +11,13 @@ const REMOVE_TASK_BY_METADATA_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/remove_task_by_metadata.sql");
 const REMOVE_TASKS_TYPE_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/remove_tasks_type.sql");
-const FETCH_TASK_TYPE_QUERY_SQLITE: &str = include_str!("../queries_sqlite/fetch_task_type.sql");
+const FETCH_AND_TOUCH_TASK_QUERY_SQLITE: &str =
+    include_str!("../queries_sqlite/fetch_and_touch_task.sql");
 const FIND_TASK_BY_UNIQ_HASH_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_SQLITE: &str = include_str!("../queries_sqlite/find_task_by_id.sql");
 const RETRY_TASK_QUERY_SQLITE: &str = include_str!("../queries_sqlite/retry_task.sql");
+const REFRESH_LEASE_QUERY_SQLITE: &str = include_str!("../queries_sqlite/refresh_lease.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXSQLite {}
@@ -28,9 +30,9 @@ use crate::Task;
 use chrono::{DateTime, Utc};
 use sqlx::sqlite::SqliteRow;
 use sqlx::FromRow;
-use sqlx::Pool;
 use sqlx::Row;
 use sqlx::Sqlite;
+use sqlx::SqliteConnection;
 use uuid::Uuid;
 use SqlXQuery as Q;
 
@@ -80,14 +82,14 @@ impl FangQueryable<Sqlite> for BackendSqlXSQLite {}
 impl BackendSqlXSQLite {
     pub(super) async fn execute_query(
         query: SqlXQuery,
-        pool: &Pool<Sqlite>,
+        conn: &mut SqliteConnection,
         params: QueryParams<'_>,
     ) -> Result<Res, AsyncQueueError> {
         match query {
             Q::InsertTask => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::insert_task(
                     INSERT_TASK_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -97,7 +99,7 @@ impl BackendSqlXSQLite {
             Q::UpdateTaskState => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::update_task_state(
                     UPDATE_TASK_STATE_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -106,7 +108,7 @@ impl BackendSqlXSQLite {
             Q::FailTask => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::fail_task(
                     FAIL_TASK_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -116,7 +118,7 @@ impl BackendSqlXSQLite {
             Q::RemoveAllTask => {
                 let affected_rows = <BackendSqlXSQLite as FangQueryable<Sqlite>>::remove_all_task(
                     REMOVE_ALL_TASK_QUERY_SQLITE,
-                    pool,
+                    conn,
                 )
                 .await?;
 
@@ -126,7 +128,7 @@ impl BackendSqlXSQLite {
                 let affected_rows =
                     <BackendSqlXSQLite as FangQueryable<Sqlite>>::remove_all_scheduled_tasks(
                         REMOVE_ALL_SCHEDULED_TASK_QUERY_SQLITE,
-                        pool,
+                        conn,
                     )
                     .await?;
 
@@ -135,7 +137,7 @@ impl BackendSqlXSQLite {
             Q::RemoveTask => {
                 let affected_rows = <BackendSqlXSQLite as FangQueryable<Sqlite>>::remove_task(
                     REMOVE_TASK_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -146,7 +148,7 @@ impl BackendSqlXSQLite {
                 let affected_rows =
                     <BackendSqlXSQLite as FangQueryable<Sqlite>>::remove_task_by_metadata(
                         REMOVE_TASK_BY_METADATA_QUERY_SQLITE,
-                        pool,
+                        conn,
                         params,
                     )
                     .await?;
@@ -156,26 +158,26 @@ impl BackendSqlXSQLite {
             Q::RemoveTaskType => {
                 let affected_rows = <BackendSqlXSQLite as FangQueryable<Sqlite>>::remove_task_type(
                     REMOVE_TASKS_TYPE_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::fetch_task_type(
-                    FETCH_TASK_TYPE_QUERY_SQLITE,
-                    pool,
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::fetch_and_touch_task(
+                    FETCH_AND_TOUCH_TASK_QUERY_SQLITE,
+                    conn,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::find_task_by_id(
                     FIND_TASK_BY_ID_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -184,7 +186,7 @@ impl BackendSqlXSQLite {
             Q::RetryTask => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::retry_task(
                     RETRY_TASK_QUERY_SQLITE,
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
@@ -197,12 +199,22 @@ impl BackendSqlXSQLite {
                         FIND_TASK_BY_UNIQ_HASH_QUERY_SQLITE,
                         INSERT_TASK_UNIQ_QUERY_SQLITE,
                     ),
-                    pool,
+                    conn,
                     params,
                 )
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXSQLite as FangQueryable<Sqlite>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_SQLITE,
+                    conn,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }
