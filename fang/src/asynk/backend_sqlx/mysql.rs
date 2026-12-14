@@ -14,11 +14,15 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_MYSQL: &str =
     include_str!("../queries_mysql/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_MYSQL: &str = include_str!("../queries_mysql/find_task_by_id.sql");
 const RETRY_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/retry_task.sql");
+const GET_LOCK_QUERY_MYSQL: &str = include_str!("../queries_mysql/get_lock.sql");
+const RELEASE_LOCK_QUERY_MYSQL: &str = include_str!("../queries_mysql/release_lock.sql");
 
 use chrono::Duration;
 use chrono::{DateTime, Utc};
+use sqlx::mysql::MySqlConnection;
 use sqlx::mysql::MySqlQueryResult;
 use sqlx::mysql::MySqlRow;
+use sqlx::pool::PoolConnection;
 use sqlx::FromRow;
 use sqlx::MySql;
 use sqlx::Pool;
@@ -32,6 +36,21 @@ use crate::{AsyncQueueError, FangTaskState, Task};
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXMySQL {}
+
+/// A connection that may hold a `GET_LOCK` lock. MySQL keeps the lock until the session releases
+/// it or ends, so the connection closes on drop unless the release ran.
+struct UniqHashLock {
+    conn: PoolConnection<MySql>,
+    released: bool,
+}
+
+impl Drop for UniqHashLock {
+    fn drop(&mut self) {
+        if !self.released {
+            self.conn.close_on_drop();
+        }
+    }
+}
 
 impl<'a> FromRow<'a, MySqlRow> for Task {
     fn from_row(row: &'a MySqlRow) -> Result<Self, sqlx::Error> {
@@ -159,7 +178,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
     async fn insert_task_uniq(
         query: &str,
-        pool: &Pool<MySql>,
+        conn: &mut MySqlConnection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -181,7 +200,7 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
                 .bind(task_type)
                 .bind(uniq_hash)
                 .bind(scheduled_at)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await?,
         )
         .rows_affected();
@@ -193,14 +212,10 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
             });
         }
 
-        let query_params = QueryParams::builder().uuid(&uuid).build();
-
-        let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(
-            FIND_TASK_BY_ID_QUERY_MYSQL,
-            pool,
-            query_params,
-        )
-        .await?;
+        let task: Task = sqlx::query_as(FIND_TASK_BY_ID_QUERY_MYSQL)
+            .bind(uuid)
+            .fetch_one(conn)
+            .await?;
 
         Ok(task)
     }
@@ -292,24 +307,48 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
         Ok(failed_task)
     }
 
+    /// `GET_LOCK` belongs to the session rather than a transaction, so the release runs whether
+    /// or not the insert succeeded
     async fn insert_task_if_not_exists(
         queries: (&str, &str),
         pool: &Pool<MySql>,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
-        match <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_uniq_hash(
-            queries.0, pool, &params,
-        )
-        .await
-        {
-            Some(task) => Ok(task),
-            None => {
-                <BackendSqlXMySQL as FangQueryable<MySql>>::insert_task_uniq(
-                    queries.1, pool, params,
-                )
-                .await
-            }
+        let uniq_hash = calculate_hash(&params.metadata.unwrap().to_string());
+
+        let mut lock = UniqHashLock {
+            conn: pool.acquire().await?,
+            released: false,
+        };
+
+        let locked: i64 = sqlx::query_scalar(GET_LOCK_QUERY_MYSQL)
+            .bind(&uniq_hash)
+            .fetch_one(&mut *lock.conn)
+            .await?;
+
+        if locked != 1 {
+            return Err(AsyncQueueError::ResultError {
+                expected: 1,
+                found: locked as u64,
+            });
         }
+
+        let task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_or_insert_task_uniq(
+            queries,
+            &mut lock.conn,
+            params,
+        )
+        .await;
+
+        let released: Result<Option<i64>, sqlx::Error> =
+            sqlx::query_scalar(RELEASE_LOCK_QUERY_MYSQL)
+                .bind(&uniq_hash)
+                .fetch_one(&mut *lock.conn)
+                .await;
+
+        lock.released = matches!(released, Ok(Some(1)));
+
+        task
     }
 }
 

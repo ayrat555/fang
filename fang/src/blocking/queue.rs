@@ -32,6 +32,9 @@ use std::env;
 
 pub type PoolConnection = PooledConnection<ConnectionManager<PgConnection>>;
 
+/// The lock the async Postgres queue takes, so both queues exclude each other on one table
+const LOCK_UNIQ_HASH_QUERY: &str = include_str!("../asynk/queries_postgres/lock_uniq_hash.sql");
+
 #[derive(Insertable, Debug, Eq, PartialEq, Clone, TypedBuilder)]
 #[diesel(table_name = fang_tasks)]
 pub struct NewTask {
@@ -298,21 +301,29 @@ impl Queue {
 
             let uniq_hash = Self::calculate_hash(metadata.to_string());
 
-            match Self::find_task_by_uniq_hash_query(connection, &uniq_hash) {
-                Some(task) => Ok(task),
-                None => {
-                    let new_task = NewTask::builder()
-                        .scheduled_at(scheduled_at)
-                        .uniq_hash(Some(uniq_hash))
-                        .task_type(params.task_type())
-                        .metadata(serde_json::to_value(params).unwrap())
-                        .build();
+            // The lock on the uniq hash keeps two callers from both missing the task and
+            // inserting it twice
+            connection.transaction::<Task, QueueError, _>(|conn| {
+                diesel::sql_query(LOCK_UNIQ_HASH_QUERY)
+                    .bind::<diesel::sql_types::Text, _>(&uniq_hash)
+                    .execute(conn)?;
 
-                    Ok(diesel::insert_into(fang_tasks::table)
-                        .values(new_task)
-                        .get_result::<Task>(connection)?)
+                match Self::find_task_by_uniq_hash_query(conn, &uniq_hash)? {
+                    Some(task) => Ok(task),
+                    None => {
+                        let new_task = NewTask::builder()
+                            .scheduled_at(scheduled_at)
+                            .uniq_hash(Some(uniq_hash))
+                            .task_type(params.task_type())
+                            .metadata(serde_json::to_value(params).unwrap())
+                            .build();
+
+                        Ok(diesel::insert_into(fang_tasks::table)
+                            .values(new_task)
+                            .get_result::<Task>(conn)?)
+                    }
                 }
-            }
+            })
         }
     }
 
@@ -454,12 +465,12 @@ impl Queue {
     fn find_task_by_uniq_hash_query(
         connection: &mut PgConnection,
         uniq_hash: &str,
-    ) -> Option<Task> {
-        fang_tasks::table
+    ) -> Result<Option<Task>, QueueError> {
+        Ok(fang_tasks::table
             .filter(fang_tasks::uniq_hash.eq(uniq_hash))
             .filter(fang_tasks::state.eq_any(vec![FangTaskState::New, FangTaskState::Retried]))
             .first::<Task>(connection)
-            .ok()
+            .optional()?)
     }
 
     pub fn schedule_retry_query(

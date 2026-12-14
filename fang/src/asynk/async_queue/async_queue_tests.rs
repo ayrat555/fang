@@ -63,6 +63,7 @@ impl AsyncRunnable for AsyncTaskSchedule {
 /// + `$q`: Full path to type that implements `AsyncQueueable`
 /// + `$e`: An expression that returns a value of `$q` suitable for testing.
 ///   + Multiple values returned by `$e` must be able to be interacted with concurrently without interfering with each other.
+///   + `$q` must have a `with_max_pool_size` method that opens more connections to the same storage.
 macro_rules! test_asynk_queue {
     ($mod:ident, $q:ty, $e:expr) => {
         mod $mod {
@@ -316,6 +317,39 @@ macro_rules! test_asynk_queue {
                     .await
                     .unwrap();
                 assert_eq!(1, result);
+            }
+
+            #[tokio::test]
+            async fn concurrent_uniq_inserts_keep_one_task() {
+                let test: $q = $e.await;
+                let inserters = test.with_max_pool_size(8).await;
+
+                let mut inserts = tokio::task::JoinSet::new();
+                for _ in 0..8 {
+                    let inserter = inserters.clone();
+                    inserts.spawn(async move {
+                        for number in 0..10 {
+                            inserter
+                                .insert_task(&AsyncUniqTask { number })
+                                .await
+                                .unwrap();
+                        }
+                    });
+                }
+                while let Some(inserted) = inserts.join_next().await {
+                    inserted.unwrap();
+                }
+
+                let mut rows = Vec::new();
+                for number in 0..10 {
+                    rows.push(
+                        test.remove_task_by_metadata(&AsyncUniqTask { number })
+                            .await
+                            .unwrap(),
+                    );
+                }
+
+                assert_eq!(vec![1; 10], rows);
             }
         }
     };

@@ -80,7 +80,7 @@ jobs:
         run: cargo test "blocking::queue::postgres" --verbose --features blocking --color always -- --nocapture
 
       - name: Run blocking dirty tests
-        run: cargo test "blocking::worker" --verbose --features blocking -- --ignored
+        run: cargo test "blocking::" --verbose --features blocking -- --ignored
 
   test_fang_derive_error:
     name: Test fang_derive_error

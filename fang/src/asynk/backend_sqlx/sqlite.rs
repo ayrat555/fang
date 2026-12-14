@@ -75,7 +75,27 @@ impl<'a> FromRow<'a, SqliteRow> for Task {
     }
 }
 
-impl FangQueryable<Sqlite> for BackendSqlXSQLite {}
+impl FangQueryable<Sqlite> for BackendSqlXSQLite {
+    /// SQLite has one writer, and `BEGIN IMMEDIATE` takes the write lock before the find
+    async fn insert_task_if_not_exists(
+        queries: (&str, &str),
+        pool: &Pool<Sqlite>,
+        params: QueryParams<'_>,
+    ) -> Result<Task, AsyncQueueError> {
+        let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+        let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::find_or_insert_task_uniq(
+            queries,
+            &mut transaction,
+            params,
+        )
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(task)
+    }
+}
 
 impl BackendSqlXSQLite {
     pub(super) async fn execute_query(

@@ -20,6 +20,7 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES: &str =
 const FIND_TASK_BY_ID_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_id.sql");
 const RETRY_TASK_QUERY_POSTGRES: &str = include_str!("../queries_postgres/retry_task.sql");
+const LOCK_UNIQ_HASH_QUERY_POSTGRES: &str = include_str!("../queries_postgres/lock_uniq_hash.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXPg {}
@@ -35,7 +36,7 @@ use uuid::Uuid;
 use SqlXQuery as Q;
 
 use super::FangQueryable;
-use super::{QueryParams, Res, SqlXQuery};
+use super::{calculate_hash, QueryParams, Res, SqlXQuery};
 use crate::AsyncQueueError;
 use crate::FangTaskState;
 use crate::Task;
@@ -82,7 +83,33 @@ impl<'a> FromRow<'a, PgRow> for Task {
     }
 }
 
-impl FangQueryable<Postgres> for BackendSqlXPg {}
+impl FangQueryable<Postgres> for BackendSqlXPg {
+    async fn insert_task_if_not_exists(
+        queries: (&str, &str),
+        pool: &Pool<Postgres>,
+        params: QueryParams<'_>,
+    ) -> Result<Task, AsyncQueueError> {
+        let uniq_hash = calculate_hash(&params.metadata.unwrap().to_string());
+
+        let mut transaction = pool.begin().await?;
+
+        sqlx::query(LOCK_UNIQ_HASH_QUERY_POSTGRES)
+            .bind(uniq_hash)
+            .execute(&mut *transaction)
+            .await?;
+
+        let task = <BackendSqlXPg as FangQueryable<Postgres>>::find_or_insert_task_uniq(
+            queries,
+            &mut transaction,
+            params,
+        )
+        .await?;
+
+        transaction.commit().await?;
+
+        Ok(task)
+    }
+}
 
 impl BackendSqlXPg {
     pub(super) async fn execute_query(
