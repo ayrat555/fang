@@ -225,6 +225,9 @@ static ASYNC_QUEUE_SQLITE_TEST_COUNTER: Mutex<u32> = Mutex::const_new(0);
 static ASYNC_QUEUE_MYSQL_TEST_COUNTER: Mutex<u32> = Mutex::const_new(0);
 
 #[cfg(test)]
+use sqlx::AssertSqlSafe;
+
+#[cfg(test)]
 use sqlx::Executor;
 
 #[cfg(all(test, feature = "asynk-sqlite"))]
@@ -655,14 +658,14 @@ impl AsyncQueue {
         let mut conn = res.pool.unwrap_pg_pool().acquire().await.unwrap();
 
         log::info!("Deleting database {db_name} ...");
-        conn.execute(delete_query).await.unwrap();
+        conn.execute(AssertSqlSafe(delete_query)).await.unwrap();
 
         log::info!("Creating database {db_name} ...");
         let expected_error: &str = &format!(
             "source database \"{}\" is being accessed by other users",
             base_db
         );
-        while let Err(e) = conn.execute(create_query).await {
+        while let Err(e) = conn.execute(AssertSqlSafe(create_query)).await {
             if e.as_database_error().unwrap().message() != expected_error {
                 panic!("{:?}", e);
             }
@@ -743,14 +746,14 @@ impl AsyncQueue {
         let mut conn = res.pool.unwrap_mysql_pool().acquire().await.unwrap();
 
         log::info!("Deleting database {db_name} ...");
-        conn.execute(delete_query).await.unwrap();
+        conn.execute(AssertSqlSafe(delete_query)).await.unwrap();
 
         log::info!("Creating database {db_name} ...");
         let expected_error: &str = &format!(
             "source database \"{}\" is being accessed by other users",
             base_db
         );
-        while let Err(e) = conn.execute(create_query).await {
+        while let Err(e) = conn.execute(AssertSqlSafe(create_query)).await {
             if e.as_database_error().unwrap().message() != expected_error {
                 panic!("{:?}", e);
             }

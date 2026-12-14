@@ -10,7 +10,7 @@ repository = "https://github.com/ayrat555/fang"
 edition = "2021"
 license = "MIT"
 readme = "README.md"
-rust-version = "1.77"
+rust-version = "1.95"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
@@ -60,13 +60,14 @@ diesel_migrations = { version = "2.1", features = [
   "sqlite",
   "mysql",
 ] }
-sqlx = { version = "0.8", features = [
+sqlx = { version = "0.9", features = [
   "any",
   "macros",
   "chrono",
   "uuid",
   "json",
-  "runtime-tokio-rustls",
+  "runtime-tokio",
+  "tls-rustls-ring",
   "postgres",
   "sqlite",
   "mysql",
@@ -88,13 +89,14 @@ typetag = "0.2"
 uuid = { version = "1.1", features = ["v4"] }
 url = "2"
 fang-derive-error = { version = "0.1.0", optional = true }
-sqlx = { version = "0.8", features = [
+sqlx = { version = "0.9", features = [
   "any",
   "macros",
   "chrono",
   "uuid",
   "json",
-  "runtime-tokio-rustls",
+  "runtime-tokio",
+  "tls-rustls-ring",
 ], optional = true }
 
 [dependencies.diesel]
