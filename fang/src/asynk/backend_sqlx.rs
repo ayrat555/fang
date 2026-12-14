@@ -56,6 +56,8 @@ pub(crate) struct QueryParams<'a> {
     backoff_seconds: Option<u32>,
     #[builder(default, setter(strip_option))]
     task: Option<&'a Task>,
+    #[builder(default)]
+    lease: Option<Duration>,
 }
 
 pub(crate) enum Res {
@@ -137,6 +139,7 @@ pub(crate) enum SqlXQuery {
     FindTaskById,
     RetryTask,
     InsertTaskIfNotExists,
+    RefreshLease,
 }
 
 use crate::AsyncQueueError;
@@ -160,13 +163,15 @@ where
     for<'r> &'r str: Encode<'r, DB> + Type<DB>,
     for<'r> i32: Encode<'r, DB> + Type<DB>,
     for<'r> DateTime<Utc>: Encode<'r, DB> + Type<DB>,
+    for<'r> Option<DateTime<Utc>>: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Uuid: Encode<'r, DB> + Type<DB>,
     for<'r> &'r serde_json::Value: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Pool<DB>: Executor<'r, Database = DB>,
     for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
-    /// Claims the oldest due task of a type in one statement, so no other worker can claim it in between
+    /// Claims the oldest due task of a type in one statement, so no other worker can claim it in between.
+    /// With a lease, an `in_progress` task last refreshed before `now - lease` is claimed again as a retry.
     async fn fetch_and_touch_task(
         query: &str,
         pool: &Pool<DB>,
@@ -181,10 +186,27 @@ where
         let task: Option<Task> = sqlx::query_as(query)
             .bind(task_type)
             .bind(now)
+            .bind(params.lease.map(|lease| now - lease))
             .fetch_optional(pool)
             .await?;
 
         Ok(task)
+    }
+
+    async fn refresh_lease(
+        query: &str,
+        pool: &Pool<DB>,
+        params: QueryParams<'_>,
+    ) -> Result<u64, AsyncQueueError> {
+        let now = Utc::now();
+
+        Ok(sqlx::query(query)
+            .bind(now)
+            .bind(params.uuid.unwrap())
+            .execute(pool)
+            .await?
+            .into()
+            .rows_affected())
     }
 
     async fn find_task_by_uniq_hash(

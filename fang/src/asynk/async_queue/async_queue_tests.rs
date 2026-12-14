@@ -228,7 +228,7 @@ macro_rules! test_asynk_queue {
                 assert_eq!(Some(2), number);
                 assert_eq!(Some("AsyncTask"), type_task);
 
-                let task = test.fetch_and_touch_task(None).await.unwrap().unwrap();
+                let task = test.fetch_and_touch_task(None, None).await.unwrap().unwrap();
 
                 let metadata = task.metadata.as_object().unwrap();
                 let number = metadata["number"].as_u64();
@@ -237,7 +237,7 @@ macro_rules! test_asynk_queue {
                 assert_eq!(Some(1), number);
                 assert_eq!(Some("AsyncTask"), type_task);
 
-                let task = test.fetch_and_touch_task(None).await.unwrap().unwrap();
+                let task = test.fetch_and_touch_task(None, None).await.unwrap().unwrap();
                 let metadata = task.metadata.as_object().unwrap();
                 let number = metadata["number"].as_u64();
                 let type_task = metadata["type"].as_str();
@@ -260,7 +260,7 @@ macro_rules! test_asynk_queue {
                     let worker = workers.clone();
                     claims.spawn(async move {
                         let mut claimed = Vec::new();
-                        while let Some(task) = worker.fetch_and_touch_task(None).await.unwrap() {
+                        while let Some(task) = worker.fetch_and_touch_task(None, None).await.unwrap() {
                             claimed.push(task.id);
                         }
                         claimed
@@ -348,6 +348,38 @@ macro_rules! test_asynk_queue {
                     .await
                     .unwrap();
                 assert_eq!(1, result);
+            }
+
+            #[tokio::test]
+            async fn an_expired_lease_is_claimed_again_as_a_retry() {
+                let test: $q = $e.await;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                let task = test.insert_task(&AsyncTask { number: 1 }).await.unwrap();
+                test.fetch_and_touch_task(None, lease).await.unwrap().unwrap();
+                assert_eq!(None, test.fetch_and_touch_task(None, lease).await.unwrap());
+
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+                assert_eq!(None, test.fetch_and_touch_task(None, None).await.unwrap());
+                let recovered = test.fetch_and_touch_task(None, lease).await.unwrap().unwrap();
+                assert_eq!(task.id, recovered.id);
+                assert_eq!(FangTaskState::InProgress, recovered.state);
+                assert_eq!(1, recovered.retries);
+            }
+
+            #[tokio::test]
+            async fn a_refreshed_lease_is_not_claimed_again() {
+                let test: $q = $e.await;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                test.insert_task(&AsyncTask { number: 1 }).await.unwrap();
+                let claimed = test.fetch_and_touch_task(None, lease).await.unwrap().unwrap();
+
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                test.refresh_lease(&claimed).await.unwrap();
+
+                assert_eq!(None, test.fetch_and_touch_task(None, lease).await.unwrap());
             }
         }
     };

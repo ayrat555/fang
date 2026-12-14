@@ -85,10 +85,16 @@ pub trait AsyncQueueable: Send + Sync {
     /// fetch a task of the type `common`. After fetching it should update the state of the task to
     /// `FangTaskState::InProgress`.
     ///
+    /// With a `lease`, it also retrieves a `FangTaskState::InProgress` task whose lease wasn't refreshed
+    /// for that long, because its worker stopped, and counts the claim as a retry.
     async fn fetch_and_touch_task(
         &self,
         task_type: Option<String>,
+        lease: Option<std::time::Duration>,
     ) -> Result<Option<Task>, AsyncQueueError>;
+
+    /// Restarts the lease of a `FangTaskState::InProgress` task, so no other worker claims it while it runs.
+    async fn refresh_lease(&self, task: &Task) -> Result<(), AsyncQueueError>;
 
     /// Enqueue a task to the queue, The task will be executed as soon as possible by the worker of the same type
     /// created by an AsyncWorkerPool.
@@ -297,13 +303,22 @@ impl AsyncQueue {
         pool: &InternalPool,
         backend: &BackendSqlX,
         task_type: Option<String>,
+        lease: Option<std::time::Duration>,
     ) -> Result<Option<Task>, AsyncQueueError> {
         let task_type = match task_type {
             Some(passed_task_type) => passed_task_type,
             None => DEFAULT_TASK_TYPE.to_string(),
         };
 
-        let query_params = QueryParams::builder().task_type(&task_type).build();
+        let lease = lease
+            .map(chrono::Duration::from_std)
+            .transpose()
+            .map_err(|_| AsyncQueueError::TimeError)?;
+
+        let query_params = QueryParams::builder()
+            .task_type(&task_type)
+            .lease(lease)
+            .build();
 
         let task = backend
             .execute_query(SqlXQuery::FetchAndTouchTask, pool, query_params)
@@ -418,6 +433,7 @@ impl AsyncQueueable for AsyncQueue {
     async fn fetch_and_touch_task(
         &self,
         task_type: Option<String>,
+        lease: Option<std::time::Duration>,
     ) -> Result<Option<Task>, AsyncQueueError> {
         self.check_if_connection()?;
         // this unwrap is safe because we check if connection is established
@@ -425,9 +441,24 @@ impl AsyncQueueable for AsyncQueue {
 
         let backend = pool.backend()?;
 
-        let task = Self::fetch_and_touch_task_query(pool, &backend, task_type).await?;
+        let task = Self::fetch_and_touch_task_query(pool, &backend, task_type, lease).await?;
 
         Ok(task)
+    }
+
+    async fn refresh_lease(&self, task: &Task) -> Result<(), AsyncQueueError> {
+        self.check_if_connection()?;
+
+        let pool = &self.pool;
+        let backend = pool.backend()?;
+
+        let query_params = QueryParams::builder().uuid(&task.id).build();
+
+        backend
+            .execute_query(SqlXQuery::RefreshLease, pool, query_params)
+            .await?;
+
+        Ok(())
     }
 
     async fn insert_task(&self, task: &dyn AsyncRunnable) -> Result<Task, AsyncQueueError> {

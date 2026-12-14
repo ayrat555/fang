@@ -119,7 +119,7 @@ macro_rules! test_queue {
                 let _task2 = queue.insert_task(&task2).unwrap();
 
                 let found_task = queue
-                    .fetch_and_touch_task(COMMON_TYPE.to_string())
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
                     .unwrap()
                     .unwrap();
 
@@ -180,7 +180,7 @@ macro_rules! test_queue {
                 let task = queue.insert_task(&task).unwrap();
 
                 let found_task = queue
-                    .fetch_and_touch_task(COMMON_TYPE.to_string())
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
                     .unwrap()
                     .unwrap();
 
@@ -198,7 +198,9 @@ macro_rules! test_queue {
             fn fetch_and_touch_returns_none() {
                 let queue: $q = $e;
 
-                let found_task = queue.fetch_and_touch_task(COMMON_TYPE.to_string()).unwrap();
+                let found_task = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                    .unwrap();
 
                 assert_eq!(None, found_task);
             }
@@ -332,6 +334,62 @@ macro_rules! test_queue {
                 assert!(queue.find_task_by_id(&task1.id).is_none());
                 assert!(queue.find_task_by_id(&task2.id).is_some());
                 assert!(queue.find_task_by_id(&task3.id).is_some());
+            }
+
+            #[test]
+            fn an_expired_lease_is_claimed_again_as_a_retry() {
+                let queue: $q = $e;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                let task = queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                        .unwrap()
+                );
+
+                std::thread::sleep(std::time::Duration::from_secs(2));
+
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), None)
+                        .unwrap()
+                );
+                let recovered = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(task.id, recovered.id);
+                assert_eq!(FangTaskState::InProgress, recovered.state);
+                assert_eq!(1, recovered.retries);
+            }
+
+            #[test]
+            fn a_refreshed_lease_is_not_claimed_again() {
+                let queue: $q = $e;
+                let lease = Some(std::time::Duration::from_secs(1));
+
+                queue.insert_task(&PepeTask { number: 10 }).unwrap();
+                let claimed = queue
+                    .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                    .unwrap()
+                    .unwrap();
+
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                queue.refresh_lease(&claimed).unwrap();
+
+                assert_eq!(
+                    None,
+                    queue
+                        .fetch_and_touch_task(COMMON_TYPE.to_string(), lease)
+                        .unwrap()
+                );
             }
         }
     };

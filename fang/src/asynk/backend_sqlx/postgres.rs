@@ -20,6 +20,7 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES: &str =
 const FIND_TASK_BY_ID_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_id.sql");
 const RETRY_TASK_QUERY_POSTGRES: &str = include_str!("../queries_postgres/retry_task.sql");
+const REFRESH_LEASE_QUERY_POSTGRES: &str = include_str!("../queries_postgres/refresh_lease.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXPg {}
@@ -210,6 +211,16 @@ impl BackendSqlXPg {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXPg as FangQueryable<Postgres>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_POSTGRES,
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }

@@ -14,6 +14,8 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_MYSQL: &str =
     include_str!("../queries_mysql/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_MYSQL: &str = include_str!("../queries_mysql/find_task_by_id.sql");
 const RETRY_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/retry_task.sql");
+const CLAIM_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/claim_task.sql");
+const REFRESH_LEASE_QUERY_MYSQL: &str = include_str!("../queries_mysql/refresh_lease.sql");
 
 use chrono::Duration;
 use chrono::{DateTime, Utc};
@@ -85,21 +87,26 @@ impl FangQueryable<MySql> for BackendSqlXMySQL {
 
         let now = Utc::now();
 
-        let state_str: &str = FangTaskState::InProgress.into();
-
         let mut transaction = pool.begin().await?;
 
         let found: Option<Task> = sqlx::query_as(query)
             .bind(task_type)
             .bind(now)
+            .bind(params.lease.map(|lease| now - lease))
             .fetch_optional(&mut *transaction)
             .await?;
 
         let task = match found {
             Some(found) => {
-                sqlx::query(UPDATE_TASK_STATE_QUERY_MYSQL)
-                    .bind(state_str)
+                let retries = if found.state == FangTaskState::InProgress {
+                    found.retries + 1
+                } else {
+                    found.retries
+                };
+
+                sqlx::query(CLAIM_TASK_QUERY_MYSQL)
                     .bind(now)
+                    .bind(retries)
                     .bind(found.id)
                     .execute(&mut *transaction)
                     .await?;
@@ -488,6 +495,16 @@ impl BackendSqlXMySQL {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXMySQL as FangQueryable<MySql>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_MYSQL,
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }

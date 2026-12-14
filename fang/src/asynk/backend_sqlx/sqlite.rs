@@ -17,6 +17,7 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_SQLITE: &str = include_str!("../queries_sqlite/find_task_by_id.sql");
 const RETRY_TASK_QUERY_SQLITE: &str = include_str!("../queries_sqlite/retry_task.sql");
+const REFRESH_LEASE_QUERY_SQLITE: &str = include_str!("../queries_sqlite/refresh_lease.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXSQLite {}
@@ -204,6 +205,16 @@ impl BackendSqlXSQLite {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::RefreshLease => {
+                let affected_rows = <BackendSqlXSQLite as FangQueryable<Sqlite>>::refresh_lease(
+                    REFRESH_LEASE_QUERY_SQLITE,
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(affected_rows))
             }
         }
     }

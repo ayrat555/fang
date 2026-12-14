@@ -7,6 +7,7 @@ use crate::SleepParams;
 use log::error;
 use log::info;
 use std::thread;
+use std::time::Duration;
 use typed_builder::TypedBuilder;
 
 #[derive(Clone, TypedBuilder)]
@@ -30,6 +31,11 @@ where
     /// The type of tasks that will be executed by `AsyncWorkerPool`.
     #[builder(setter(into), default=COMMON_TYPE.into())]
     pub task_type: String,
+    /// How long a running task's lease lasts. A worker refreshes it every third of the lease while the
+    /// task runs, and a task whose lease expired, because its worker stopped, is claimed again as a
+    /// retry. Every pool of a task type should use the same lease. `None` never claims a task again.
+    #[builder(setter(into), default)]
+    pub lease: Option<Duration>,
 }
 
 #[derive(Clone, TypedBuilder)]
@@ -90,6 +96,7 @@ where
                     .task_type(self.worker_pool.task_type.clone())
                     .retention_mode(self.worker_pool.retention_mode.clone())
                     .sleep_params(self.worker_pool.sleep_params.clone())
+                    .lease(self.worker_pool.lease)
                     .build();
 
                 // Run worker
