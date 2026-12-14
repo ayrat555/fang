@@ -358,6 +358,34 @@ Check out:
 - [El Monitorro](https://github.com/ayrat555/el_monitorro) - telegram feed reader. It uses the Fang's blocking module to synchronize feeds and deliver updates to users.
 - [weather_bot_rust](https://github.com/pxp9/weather_bot_rust) - A bot that provides weather info. It uses the Fang's asynk module to process updates from Telegram users and schedule weather info.
 
+### Stopping workers
+
+`start` returns a handle. Its `shutdown` stops the workers from claiming more tasks, wakes the ones sleeping between polls, and waits up to the grace period you pass for their running tasks to finish. Each finishes as usual, so a cron task queues its next run. `shutdown` returns whether every worker stopped in time. A worker still running a task then stops once the task finishes, so a process that exits first leaves the task `in_progress`.
+
+Dropping the handle leaves the workers running.
+
+#### the Blocking feature
+
+```rust
+use std::time::Duration;
+
+let workers = worker_pool.start()?;
+
+// when the process is told to stop
+workers.shutdown(Duration::from_secs(25));
+```
+
+#### the Asynk feature
+
+```rust
+use std::time::Duration;
+
+let workers = pool.start().await;
+
+tokio::signal::ctrl_c().await?;
+workers.shutdown(Duration::from_secs(25)).await;
+```
+
 ### Configuration
 
 #### Blocking feature

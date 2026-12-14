@@ -1,13 +1,14 @@
 use crate::queue::Queueable;
 use crate::runnable::Runnable;
 use crate::runnable::COMMON_TYPE;
+use crate::worker_pool::Shutdown;
 use crate::FangError;
 use crate::FangTaskState;
 use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
 use log::error;
-use std::thread;
+use std::sync::Arc;
 use typed_builder::TypedBuilder;
 
 /// A executioner of tasks, it executes tasks only of one given task_type, it sleeps when they are
@@ -25,6 +26,9 @@ where
     pub sleep_params: SleepParams,
     #[builder(default, setter(into))]
     pub retention_mode: RetentionMode,
+    /// Set by the pool's handle to stop the worker once its running task is finished
+    #[builder(default, setter(skip))]
+    pub(crate) shutdown: Arc<Shutdown>,
 }
 
 impl<BQueue> Worker<BQueue>
@@ -53,7 +57,7 @@ where
     }
 
     pub(crate) fn run_tasks(&mut self) -> Result<(), FangError> {
-        loop {
+        while !self.shutdown.is_requested() {
             match self.queue.fetch_and_touch_task(self.task_type.clone()) {
                 Ok(Some(task)) => {
                     let actual_task: Box<dyn Runnable> =
@@ -80,6 +84,8 @@ where
                 }
             };
         }
+
+        Ok(())
     }
 
     #[cfg(test)]
@@ -121,7 +127,7 @@ where
     fn sleep(&mut self) {
         self.sleep_params.maybe_increase_sleep_period();
 
-        thread::sleep(self.sleep_params.sleep_period);
+        self.shutdown.sleep(self.sleep_params.sleep_period);
     }
 
     fn finalize_task(&self, task: &Task, result: &Result<(), FangError>) -> Result<(), FangError> {
