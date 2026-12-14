@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- add `shutdown` to the handles that `AsyncWorkerPool::start` and `WorkerPool::start` now return, which stops the workers once their running tasks finish - [#175]
+- **breaking:** `WorkerPool::start` returns `Result<WorkerPoolHandle, FangError>` - [#175]
+
+[#175]: https://github.com/ayrat555/fang/issues/175
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]

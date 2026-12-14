@@ -113,7 +113,7 @@ optional = true
 
 [dependencies.tokio]
 version = "1.25"
-features = ["rt", "time", "macros"] #, "tracing"]
+features = ["rt", "time", "macros", "sync"] #, "tracing"]
 optional = true
 
 [dependencies.async-trait]

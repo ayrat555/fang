@@ -151,7 +151,7 @@ jobs:
         run: cargo test "asynk::async_queue::postgres" --verbose --features asynk-postgres --color always -- --nocapture
 
       - name: Run worker tests
-        run: cargo test "asynk::async_worker::async_worker_tests" --verbose --features asynk-postgres --color always -- --nocapture
+        run: cargo test "asynk::async_worker" --verbose --features asynk-postgres --color always -- --nocapture
 
   test_sqlite:
     name: Test sqlite

@@ -7,6 +7,8 @@ use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
 use log::error;
+use std::sync::Arc;
+use tokio::sync::watch;
 use typed_builder::TypedBuilder;
 
 /// it executes tasks only of task_type type, it sleeps when there are no tasks in the queue
@@ -23,6 +25,9 @@ where
     pub sleep_params: SleepParams,
     #[builder(default, setter(into))]
     pub retention_mode: RetentionMode,
+    /// Set by the pool's handle to stop the worker once its running task is finished
+    #[builder(default = Arc::new(watch::channel(false).0), setter(skip))]
+    pub(crate) shutdown: Arc<watch::Sender<bool>>,
 }
 
 impl<AQueue> AsyncWorker<AQueue>
@@ -86,11 +91,18 @@ where
     async fn sleep(&mut self) {
         self.sleep_params.maybe_increase_sleep_period();
 
-        tokio::time::sleep(self.sleep_params.sleep_period).await;
+        // Subscribed before the check, so a shutdown requested after it ends the sleep
+        let mut shutdown = self.shutdown.subscribe();
+        if !*shutdown.borrow() {
+            tokio::select! {
+                _ = tokio::time::sleep(self.sleep_params.sleep_period) => {}
+                _ = shutdown.changed() => {}
+            }
+        }
     }
 
     pub(crate) async fn run_tasks(&mut self) -> Result<(), FangError> {
-        loop {
+        while !*self.shutdown.borrow() {
             //fetch task
             match self
                 .queue
@@ -125,6 +137,8 @@ where
                 }
             };
         }
+
+        Ok(())
     }
 }
 
