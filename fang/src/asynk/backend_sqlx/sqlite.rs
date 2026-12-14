@@ -16,6 +16,9 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_SQLITE: &str = include_str!("../queries_sqlite/find_task_by_id.sql");
 const RETRY_TASK_QUERY_SQLITE: &str = include_str!("../queries_sqlite/retry_task.sql");
+const FIND_WAITING_TASKS_BY_TYPE_QUERY_SQLITE: &str =
+    include_str!("../queries_sqlite/find_waiting_tasks_by_type.sql");
+const RESCHEDULE_TASK_QUERY_SQLITE: &str = include_str!("../queries_sqlite/reschedule_task.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXSQLite {}
@@ -203,6 +206,21 @@ impl BackendSqlXSQLite {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::SyncCronTasks => {
+                let removed = <BackendSqlXSQLite as FangQueryable<Sqlite>>::sync_cron_tasks(
+                    (
+                        FIND_WAITING_TASKS_BY_TYPE_QUERY_SQLITE,
+                        RESCHEDULE_TASK_QUERY_SQLITE,
+                        REMOVE_TASK_QUERY_SQLITE,
+                        INSERT_TASK_UNIQ_QUERY_SQLITE,
+                    ),
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(removed))
             }
         }
     }

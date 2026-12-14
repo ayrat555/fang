@@ -1,0 +1,1 @@
+UPDATE fang_tasks SET scheduled_at = ?, updated_at = ? WHERE id = ?

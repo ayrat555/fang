@@ -1,0 +1,1 @@
+SELECT * FROM fang_tasks WHERE task_type = $1 AND json_extract(metadata, '$.type') = $2 AND state in ('new', 'retried') ORDER BY created_at

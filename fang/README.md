@@ -251,6 +251,18 @@ If your timezone is UTC + 2 and you want to schedule at 11:00:
 let expression = "0 0 9 * * * *";
 ```
 
+### Keeping cron tasks in sync with the code
+
+A cron task's schedule lives in its waiting run, and a restart doesn't update it: a changed pattern applies only after the old run, and a task whose fields changed keeps running next to the new one. At startup, before starting the workers, pass every cron task the code declares to `sync_cron_tasks`:
+
+```rust
+queue
+    .sync_cron_tasks(&[&MyCronTask {}, &MyEveryNSecsCronTask { every_n_secs: 60 }])
+    .await?;
+```
+
+For the Rust types and task types of those tasks, it keeps each task's waiting run and moves it to the current pattern's next time, removes their other waiting runs, and schedules any task with no waiting run, in one transaction. A retried run keeps its backoff, and runs in progress and tasks of other types are left alone. Every task must be `uniq()`. The blocking `Queue` has the same method.
+
 ### Enqueuing a task
 
 #### the Blocking feature

@@ -2,6 +2,7 @@
 mod async_queue_tests;
 
 use crate::asynk::async_runnable::AsyncRunnable;
+use crate::backend_sqlx::CronTask;
 use crate::backend_sqlx::QueryParams;
 use crate::backend_sqlx::SqlXQuery;
 use crate::CronError;
@@ -293,6 +294,51 @@ impl AsyncQueue {
         Ok(())
     }
 
+    /// Makes the queued runs of cron tasks match `tasks`, every cron task the code declares. Call it at
+    /// startup, before the workers start. It returns how many waiting runs it removed.
+    ///
+    /// In one transaction, for the runs of the same Rust types and task types as `tasks`:
+    /// - A waiting run of a task in `tasks` is kept. A `FangTaskState::New` one that isn't due yet moves to
+    ///   the task's next run time, so a changed cron pattern applies right away. A `FangTaskState::Retried`
+    ///   one keeps its backoff.
+    /// - Every other waiting run is removed, like one left by a task whose fields changed.
+    /// - A task in `tasks` with no waiting run is scheduled.
+    ///
+    /// `FangTaskState::InProgress` runs, and runs of other types, are left alone. Every task must be `uniq()`.
+    pub async fn sync_cron_tasks(
+        &self,
+        tasks: &[&dyn AsyncRunnable],
+    ) -> Result<u64, AsyncQueueError> {
+        self.check_if_connection()?;
+
+        let pool = &self.pool;
+        let backend = pool.backend()?;
+
+        let cron_tasks = tasks
+            .iter()
+            .map(|task| {
+                if task.uniq() {
+                    Ok(CronTask {
+                        metadata: serde_json::to_value(task)?,
+                        task_type: task.task_type(),
+                        scheduled_at: Self::scheduled_at(*task)?,
+                    })
+                } else {
+                    Err(AsyncQueueError::TaskNotUniqError)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let query_params = QueryParams::builder().cron_tasks(&cron_tasks).build();
+
+        let removed = backend
+            .execute_query(SqlXQuery::SyncCronTasks, pool, query_params)
+            .await?
+            .unwrap_u64();
+
+        Ok(removed)
+    }
+
     async fn fetch_and_touch_task_query(
         pool: &InternalPool,
         backend: &BackendSqlX,
@@ -371,6 +417,20 @@ impl AsyncQueue {
         Ok(task)
     }
 
+    /// When a task's next run is due, by its `cron`
+    fn scheduled_at(task: &dyn AsyncRunnable) -> Result<DateTime<Utc>, AsyncQueueError> {
+        match task.cron() {
+            Some(CronPattern(cron_pattern)) => Schedule::from_str(&cron_pattern)?
+                .upcoming(Utc)
+                .next()
+                .ok_or(AsyncQueueError::CronError(CronError::NoTimestampsError)),
+            Some(ScheduleOnce(datetime)) => Ok(datetime),
+            None => Err(AsyncQueueError::CronError(
+                CronError::TaskNotSchedulableError,
+            )),
+        }
+    }
+
     async fn schedule_task_query(
         pool: &InternalPool,
         backend: &BackendSqlX,
@@ -378,23 +438,7 @@ impl AsyncQueue {
     ) -> Result<Task, AsyncQueueError> {
         let metadata = serde_json::to_value(task)?;
 
-        let scheduled_at = match task.cron() {
-            Some(scheduled) => match scheduled {
-                CronPattern(cron_pattern) => {
-                    let schedule = Schedule::from_str(&cron_pattern)?;
-                    let mut iterator = schedule.upcoming(Utc);
-                    iterator
-                        .next()
-                        .ok_or(AsyncQueueError::CronError(CronError::NoTimestampsError))?
-                }
-                ScheduleOnce(datetime) => datetime,
-            },
-            None => {
-                return Err(AsyncQueueError::CronError(
-                    CronError::TaskNotSchedulableError,
-                ));
-            }
-        };
+        let scheduled_at = Self::scheduled_at(task)?;
 
         let task: Task = if !task.uniq() {
             Self::insert_task_query(pool, backend, &metadata, &task.task_type(), &scheduled_at)
@@ -627,6 +671,45 @@ impl AsyncQueueable for AsyncQueue {
             .unwrap_task();
 
         Ok(failed_task)
+    }
+}
+
+#[cfg(test)]
+impl AsyncQueue {
+    /// Makes the DB refuse every new task, so a test can fail an insert inside a transaction
+    pub(crate) async fn refuse_inserts(&self) {
+        match &self.pool {
+            #[cfg(feature = "asynk-postgres")]
+            InternalPool::Pg(pool) => {
+                pool.execute(
+                    "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                     BEGIN RAISE EXCEPTION 'insert refused'; END $$; \
+                     CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                     FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+                )
+                .await
+                .unwrap();
+            }
+            #[cfg(feature = "asynk-mysql")]
+            InternalPool::MySql(pool) => {
+                pool.execute(
+                    "CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                     FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'insert refused'",
+                )
+                .await
+                .unwrap();
+            }
+            #[cfg(feature = "asynk-sqlite")]
+            InternalPool::Sqlite(pool) => {
+                pool.execute(
+                    "CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                     BEGIN SELECT RAISE(ABORT, 'insert refused'); END",
+                )
+                .await
+                .unwrap();
+            }
+            InternalPool::NoBackend => panic!("not connected"),
+        }
     }
 }
 
