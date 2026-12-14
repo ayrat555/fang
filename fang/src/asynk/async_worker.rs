@@ -2,7 +2,7 @@ use crate::asynk::async_queue::AsyncQueueable;
 use crate::asynk::async_queue::DEFAULT_TASK_TYPE;
 use crate::asynk::async_runnable::AsyncRunnable;
 use crate::FangError;
-use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
@@ -46,53 +46,29 @@ where
             }
         };
 
-        match result {
-            Ok(_) => self.finalize_task(task, &result).await?,
-
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
-
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)
-                        .await?;
-                } else {
-                    self.finalize_task(task, &result).await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn finalize_task(
-        &self,
-        task: &Task,
-        result: &Result<(), FangError>,
-    ) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => match result {
-                Ok(_) => {
-                    self.queue
-                        .update_task_state(task, FangTaskState::Finished)
-                        .await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
             },
-            RetentionMode::RemoveAll => {
-                self.queue.remove_task(&task.id).await?;
-            }
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
+            },
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
             },
         };
+
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next).await?;
 
         Ok(())
     }
@@ -145,18 +121,10 @@ where
                     let actual_task: Box<dyn AsyncRunnable> =
                         serde_json::from_value(task.metadata.clone())?;
 
-                    let cron = actual_task.cron();
-
                     self.sleep_params.maybe_reset_sleep_period();
 
                     // run scheduled task
                     self.run(&task, &*actual_task).await?;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = cron {
-                        // program task
-                        self.queue.schedule_task(&*actual_task).await?;
-                    }
                 }
                 Ok(None) => {
                     self.sleep().await;
@@ -190,58 +158,29 @@ impl<'a> AsyncWorkerTest<'a> {
     pub async fn run(&self, task: &Task, runnable: &dyn AsyncRunnable) -> Result<(), FangError> {
         let result = runnable.run(self.queue).await;
 
-        match result {
-            Ok(_) => self.finalize_task(task, &result).await?,
-
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
-
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)
-                        .await?;
-                } else {
-                    self.finalize_task(task, &result).await?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn finalize_task(
-        &self,
-        task: &Task,
-        result: &Result<(), FangError>,
-    ) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => match result {
-                Ok(_) => {
-                    self.queue
-                        .update_task_state(task, FangTaskState::Finished)
-                        .await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
             },
-            RetentionMode::RemoveAll => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(_error) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
             },
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id).await?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description).await?;
-                }
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
             },
         };
+
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next).await?;
 
         Ok(())
     }
@@ -268,12 +207,6 @@ impl<'a> AsyncWorkerTest<'a> {
                     // run scheduled task
                     self.run(&task, &*actual_task).await?;
                     number_runned += 1;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task).await?;
-                    }
                 }
                 Ok(None) => {
                     return Ok(number_runned);
@@ -717,5 +650,47 @@ mod async_worker_tests {
             .await
             .unwrap();
         assert_eq!(None, task);
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct EveryMinuteTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for EveryMinuteTask {
+        async fn run(&self, _queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn cron(&self) -> Option<Scheduled> {
+            Some(Scheduled::CronPattern("0 * * * * * *".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cron_task_queues_its_next_run_as_it_finishes() {
+        let mut test = AsyncQueue::test_postgres().await;
+
+        let task = insert_task(&mut test, &EveryMinuteTask { number: 1 }).await;
+        let claimed = test
+            .fetch_and_touch_task(None, None)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .retention_mode(RetentionMode::KeepAll)
+            .build();
+        worker
+            .run(&claimed, &EveryMinuteTask { number: 1 })
+            .await
+            .unwrap();
+
+        let finished = test.find_task_by_id(&task.id).await.unwrap();
+        assert_eq!(FangTaskState::Finished, finished.state);
+        assert_eq!(1, test.remove_all_scheduled_tasks().await.unwrap());
     }
 }

@@ -64,6 +64,7 @@ impl AsyncRunnable for AsyncTaskSchedule {
 /// + `$e`: An expression that returns a value of `$q` suitable for testing.
 ///   + Multiple values returned by `$e` must be able to be interacted with concurrently without interfering with each other.
 ///   + `$q` must have a `with_max_pool_size` method that opens more connections to the same storage.
+///   + `$q` must have a `refuse_inserts` method that makes its storage refuse every new task.
 macro_rules! test_asynk_queue {
     ($mod:ident, $q:ty, $e:expr) => {
         mod $mod {
@@ -75,6 +76,7 @@ macro_rules! test_asynk_queue {
             };
             use $crate::asynk::async_queue::AsyncQueueable;
             use $crate::FangTaskState;
+            use $crate::Finish;
 
             #[tokio::test]
             async fn insert_task_creates_new_task() {
@@ -380,6 +382,85 @@ macro_rules! test_asynk_queue {
                 test.refresh_lease(&claimed).await.unwrap();
 
                 assert_eq!(None, test.fetch_and_touch_task(None, lease).await.unwrap());
+            }
+
+            #[tokio::test]
+            async fn finish_task_finishes_the_run_as_told() {
+                let test: $q = $e.await;
+
+                let finishes = [
+                    (Finish::Finished, Some(FangTaskState::Finished)),
+                    (
+                        Finish::Failed {
+                            error_message: "failed",
+                        },
+                        Some(FangTaskState::Failed),
+                    ),
+                    (
+                        Finish::Retried {
+                            backoff_seconds: 60,
+                            error_message: "failed",
+                        },
+                        Some(FangTaskState::Retried),
+                    ),
+                    (Finish::Removed, None),
+                ];
+
+                for (finish, state) in finishes {
+                    let task = test.insert_task(&AsyncTask { number: 1 }).await.unwrap();
+                    let claimed = test.fetch_and_touch_task(None, None).await.unwrap().unwrap();
+                    assert_eq!(task.id, claimed.id);
+
+                    test.finish_task(&claimed, finish, None).await.unwrap();
+
+                    let finished = test.find_task_by_id(&task.id).await.ok();
+                    assert_eq!(state, finished.map(|task| task.state));
+                }
+            }
+
+            #[tokio::test]
+            async fn finish_task_schedules_the_next_run() {
+                let test: $q = $e.await;
+
+                let task = test.insert_task(&AsyncTask { number: 1 }).await.unwrap();
+                let claimed = test.fetch_and_touch_task(None, None).await.unwrap().unwrap();
+                let next = AsyncTaskSchedule {
+                    number: 2,
+                    datetime: (Utc::now() + Duration::seconds(60))
+                        .round_subsecs(0)
+                        .to_string(),
+                };
+
+                test.finish_task(&claimed, Finish::Finished, Some(&next))
+                    .await
+                    .unwrap();
+
+                let finished = test.find_task_by_id(&task.id).await.unwrap();
+                assert_eq!(FangTaskState::Finished, finished.state);
+                assert_eq!(1, test.remove_all_scheduled_tasks().await.unwrap());
+            }
+
+            #[tokio::test]
+            async fn a_run_whose_next_run_is_refused_stays_in_progress() {
+                let test: $q = $e.await;
+
+                let task = test.insert_task(&AsyncTask { number: 1 }).await.unwrap();
+                let claimed = test.fetch_and_touch_task(None, None).await.unwrap().unwrap();
+                let next = AsyncTaskSchedule {
+                    number: 2,
+                    datetime: (Utc::now() + Duration::seconds(60))
+                        .round_subsecs(0)
+                        .to_string(),
+                };
+                test.refuse_inserts().await;
+
+                assert!(test
+                    .finish_task(&claimed, Finish::Finished, Some(&next))
+                    .await
+                    .is_err());
+
+                let unfinished = test.find_task_by_id(&task.id).await.unwrap();
+                assert_eq!(FangTaskState::InProgress, unfinished.state);
             }
         }
     };

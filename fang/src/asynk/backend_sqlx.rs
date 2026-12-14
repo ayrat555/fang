@@ -3,7 +3,7 @@ use sha2::Digest;
 use sha2::Sha256;
 use {
     chrono::Duration, sqlx::any::AnyQueryResult, sqlx::Database, sqlx::Encode, sqlx::Executor,
-    sqlx::FromRow, sqlx::IntoArguments, sqlx::Pool, sqlx::Type,
+    sqlx::FromRow, sqlx::IntoArguments, sqlx::Type,
 };
 
 use std::fmt::Debug;
@@ -99,15 +99,52 @@ impl BackendSqlX {
         match *self {
             #[cfg(feature = "asynk-postgres")]
             BackendSqlX::Pg => {
-                BackendSqlXPg::execute_query(_query, _pool.unwrap_pg_pool(), _params).await
+                let mut conn = _pool.unwrap_pg_pool().acquire().await?;
+                BackendSqlXPg::execute_query(_query, &mut conn, _params).await
             }
             #[cfg(feature = "asynk-sqlite")]
             BackendSqlX::Sqlite => {
-                BackendSqlXSQLite::execute_query(_query, _pool.unwrap_sqlite_pool(), _params).await
+                let mut conn = _pool.unwrap_sqlite_pool().acquire().await?;
+                BackendSqlXSQLite::execute_query(_query, &mut conn, _params).await
             }
             #[cfg(feature = "asynk-mysql")]
             BackendSqlX::MySql => {
-                BackendSqlXMySQL::execute_query(_query, _pool.unwrap_mysql_pool(), _params).await
+                let mut conn = _pool.unwrap_mysql_pool().acquire().await?;
+                BackendSqlXMySQL::execute_query(_query, &mut conn, _params).await
+            }
+        }
+    }
+
+    /// Runs the queries in order in one transaction, so a failing query undoes the ones before it
+    pub(crate) async fn execute_queries_in_transaction(
+        &self,
+        _queries: Vec<(SqlXQuery, QueryParams<'_>)>,
+        _pool: &InternalPool,
+    ) -> Result<(), AsyncQueueError> {
+        match *self {
+            #[cfg(feature = "asynk-postgres")]
+            BackendSqlX::Pg => {
+                let mut transaction = _pool.unwrap_pg_pool().begin().await?;
+                for (query, params) in _queries {
+                    BackendSqlXPg::execute_query(query, &mut transaction, params).await?;
+                }
+                Ok(transaction.commit().await?)
+            }
+            #[cfg(feature = "asynk-sqlite")]
+            BackendSqlX::Sqlite => {
+                let mut transaction = _pool.unwrap_sqlite_pool().begin().await?;
+                for (query, params) in _queries {
+                    BackendSqlXSQLite::execute_query(query, &mut transaction, params).await?;
+                }
+                Ok(transaction.commit().await?)
+            }
+            #[cfg(feature = "asynk-mysql")]
+            BackendSqlX::MySql => {
+                let mut transaction = _pool.unwrap_mysql_pool().begin().await?;
+                for (query, params) in _queries {
+                    BackendSqlXMySQL::execute_query(query, &mut transaction, params).await?;
+                }
+                Ok(transaction.commit().await?)
             }
         }
     }
@@ -166,7 +203,7 @@ where
     for<'r> Option<DateTime<Utc>>: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Uuid: Encode<'r, DB> + Type<DB>,
     for<'r> &'r serde_json::Value: Encode<'r, DB> + Type<DB>,
-    for<'r> &'r Pool<DB>: Executor<'r, Database = DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
@@ -174,7 +211,7 @@ where
     /// With a lease, an `in_progress` task last refreshed before `now - lease` is claimed again as a retry.
     async fn fetch_and_touch_task(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Option<Task>, AsyncQueueError> {
         // Unwraps by QueryParams are safe because the responsibility is of the caller
@@ -187,7 +224,7 @@ where
             .bind(task_type)
             .bind(now)
             .bind(params.lease.map(|lease| now - lease))
-            .fetch_optional(pool)
+            .fetch_optional(&mut *conn)
             .await?;
 
         Ok(task)
@@ -195,7 +232,7 @@ where
 
     async fn refresh_lease(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
         let now = Utc::now();
@@ -203,7 +240,7 @@ where
         Ok(sqlx::query(query)
             .bind(now)
             .bind(params.uuid.unwrap())
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected())
@@ -211,7 +248,7 @@ where
 
     async fn find_task_by_uniq_hash(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: &QueryParams<'_>,
     ) -> Option<Task> {
         let metadata = params.metadata.unwrap();
@@ -220,26 +257,29 @@ where
 
         sqlx::query_as(query)
             .bind(uniq_hash)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await
             .ok()
     }
 
     async fn find_task_by_id(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = params.uuid.unwrap();
 
-        let task: Task = sqlx::query_as(query).bind(uuid).fetch_one(pool).await?;
+        let task: Task = sqlx::query_as(query)
+            .bind(uuid)
+            .fetch_one(&mut *conn)
+            .await?;
 
         Ok(task)
     }
 
     async fn retry_task(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let now = Utc::now();
@@ -259,7 +299,7 @@ where
             .bind(scheduled_at)
             .bind(now)
             .bind(&uuid)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
 
         Ok(failed_task)
@@ -267,7 +307,7 @@ where
 
     async fn insert_task_uniq(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -287,14 +327,14 @@ where
             .bind(task_type)
             .bind(uniq_hash)
             .bind(scheduled_at)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
         Ok(task)
     }
 
     async fn insert_task(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let uuid = Uuid::new_v4();
@@ -309,7 +349,7 @@ where
             .bind(metadata)
             .bind(task_type)
             .bind(scheduled_at)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
 
         Ok(task)
@@ -317,7 +357,7 @@ where
 
     async fn update_task_state(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let updated_at = Utc::now();
@@ -330,7 +370,7 @@ where
             .bind(state_str)
             .bind(updated_at)
             .bind(uuid)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
 
         Ok(task)
@@ -338,7 +378,7 @@ where
 
     async fn fail_task(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
         let updated_at = Utc::now();
@@ -352,17 +392,20 @@ where
             .bind(error_message)
             .bind(updated_at)
             .bind(&uuid)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
 
         Ok(failed_task)
     }
 
-    async fn remove_all_task(query: &str, pool: &Pool<DB>) -> Result<u64, AsyncQueueError> {
+    async fn remove_all_task(
+        query: &str,
+        conn: &mut DB::Connection,
+    ) -> Result<u64, AsyncQueueError> {
         // This converts <DB>QueryResult to AnyQueryResult and then to u64
         // do not delete into() method and do not delete Into<AnyQueryResult> trait bound
         Ok(sqlx::query(query)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected())
@@ -370,7 +413,7 @@ where
 
     async fn remove_all_scheduled_tasks(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
     ) -> Result<u64, AsyncQueueError> {
         let now = Utc::now();
 
@@ -379,7 +422,7 @@ where
 
         Ok(sqlx::query(query)
             .bind(now)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected())
@@ -387,14 +430,14 @@ where
 
     async fn remove_task(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
         let uuid = params.uuid.unwrap();
 
         let result = sqlx::query(query)
             .bind(uuid)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected();
@@ -411,7 +454,7 @@ where
 
     async fn remove_task_by_metadata(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
         let metadata = serde_json::to_value(params.runnable.unwrap())?;
@@ -420,7 +463,7 @@ where
 
         Ok(sqlx::query(query)
             .bind(uniq_hash)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected())
@@ -428,14 +471,14 @@ where
 
     async fn remove_task_type(
         query: &str,
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<u64, AsyncQueueError> {
         let task_type = params.task_type.unwrap();
 
         Ok(sqlx::query(query)
             .bind(task_type)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
             .into()
             .rows_affected())
@@ -443,12 +486,12 @@ where
 
     async fn insert_task_if_not_exists(
         queries: (&str, &str),
-        pool: &Pool<DB>,
+        conn: &mut DB::Connection,
         params: QueryParams<'_>,
     ) -> Result<Task, AsyncQueueError> {
-        match Self::find_task_by_uniq_hash(queries.0, pool, &params).await {
+        match Self::find_task_by_uniq_hash(queries.0, &mut *conn, &params).await {
             Some(task) => Ok(task),
-            None => Self::insert_task_uniq(queries.1, pool, params).await,
+            None => Self::insert_task_uniq(queries.1, conn, params).await,
         }
     }
 }

@@ -2,7 +2,7 @@ use crate::queue::Queueable;
 use crate::runnable::Runnable;
 use crate::runnable::COMMON_TYPE;
 use crate::FangError;
-use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use crate::{RetentionMode, SleepParams};
@@ -52,19 +52,29 @@ where
             }
         };
 
-        match result {
-            Ok(_) => self.finalize_task(task, &result)?,
-            Err(ref error) => {
-                if task.retries < runnable.max_retries() {
-                    let backoff_seconds = runnable.backoff(task.retries as u32);
+        let finish = match &result {
+            Ok(()) => match self.retention_mode {
+                RetentionMode::KeepAll => Finish::Finished,
+                RetentionMode::RemoveAll | RetentionMode::RemoveFinished => Finish::Removed,
+            },
+            Err(error) if task.retries < runnable.max_retries() => Finish::Retried {
+                backoff_seconds: runnable.backoff(task.retries as u32),
+                error_message: &error.description,
+            },
+            Err(error) => match self.retention_mode {
+                RetentionMode::RemoveAll => Finish::Removed,
+                RetentionMode::KeepAll | RetentionMode::RemoveFinished => Finish::Failed {
+                    error_message: &error.description,
+                },
+            },
+        };
 
-                    self.queue
-                        .schedule_retry(task, backoff_seconds, &error.description)?;
-                } else {
-                    self.finalize_task(task, &result)?;
-                }
-            }
-        }
+        let next = match runnable.cron() {
+            Some(CronPattern(_)) => Some(&*runnable),
+            _ => None,
+        };
+
+        self.queue.finish_task(task, finish, next)?;
 
         Ok(())
     }
@@ -104,18 +114,9 @@ where
                 .fetch_and_touch_task(self.task_type.clone(), self.lease)
             {
                 Ok(Some(task)) => {
-                    let actual_task: Box<dyn Runnable> =
-                        serde_json::from_value(task.metadata.clone()).unwrap();
-
                     self.maybe_reset_sleep_period();
 
                     self.run(&task)?;
-
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task)?;
-                    }
                 }
                 Ok(None) => {
                     self.sleep();
@@ -140,18 +141,10 @@ where
                 .fetch_and_touch_task(self.task_type.clone(), self.lease)
             {
                 Ok(Some(task)) => {
-                    let actual_task: Box<dyn Runnable> =
-                        serde_json::from_value(task.metadata.clone()).unwrap();
-
                     self.maybe_reset_sleep_period();
 
                     self.run(&task)?;
                     number_of_task_run += 1;
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = actual_task.cron() {
-                        // program task
-                        self.queue.schedule_task(&*actual_task)?;
-                    }
                 }
                 Ok(None) => {
                     return Ok(number_of_task_run);
@@ -173,33 +166,6 @@ where
         self.sleep_params.maybe_increase_sleep_period();
 
         thread::sleep(self.sleep_params.sleep_period);
-    }
-
-    fn finalize_task(&self, task: &Task, result: &Result<(), FangError>) -> Result<(), FangError> {
-        match self.retention_mode {
-            RetentionMode::KeepAll => {
-                match result {
-                    Ok(_) => self
-                        .queue
-                        .update_task_state(task, FangTaskState::Finished)?,
-                    Err(error) => self.queue.fail_task(task, &error.description)?,
-                };
-            }
-
-            RetentionMode::RemoveAll => {
-                self.queue.remove_task(&task.id)?;
-            }
-
-            RetentionMode::RemoveFinished => match result {
-                Ok(_) => {
-                    self.queue.remove_task(&task.id)?;
-                }
-                Err(error) => {
-                    self.queue.fail_task(task, &error.description)?;
-                }
-            },
-        }
-        Ok(())
     }
 }
 
@@ -621,5 +587,52 @@ mod worker_tests {
         let mut pooled_connection = worker.queue.connection_pool.get().unwrap();
 
         Queue::remove_tasks_of_type_query(&mut pooled_connection, "type_scheduled").unwrap();
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct EveryMinuteTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    impl Runnable for EveryMinuteTask {
+        fn run(&self, _queue: &dyn Queueable) -> Result<(), FangError> {
+            Ok(())
+        }
+
+        fn task_type(&self) -> String {
+            "every_minute".to_string()
+        }
+
+        fn cron(&self) -> Option<Scheduled> {
+            Some(Scheduled::CronPattern("0 * * * * * *".to_string()))
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn a_cron_task_queues_its_next_run_as_it_finishes() {
+        let queue = Queue::builder()
+            .connection_pool(Queue::connection_pool(1))
+            .build();
+
+        let task = queue.insert_task(&EveryMinuteTask { number: 1 }).unwrap();
+        let claimed = queue
+            .fetch_and_touch_task("every_minute".to_string(), None)
+            .unwrap()
+            .unwrap();
+
+        let worker = Worker::<Queue>::builder()
+            .queue(queue.clone())
+            .task_type("every_minute")
+            .retention_mode(RetentionMode::KeepAll)
+            .build();
+        worker.run(&claimed).unwrap();
+
+        let finished = queue.find_task_by_id(&task.id).unwrap();
+        let runs = queue.remove_tasks_of_type("every_minute").unwrap();
+
+        assert_eq!(FangTaskState::Finished, finished.state);
+        assert_eq!(2, runs, "the finished run and its next run");
     }
 }

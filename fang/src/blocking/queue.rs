@@ -5,6 +5,7 @@ use crate::postgres_schema::fang_tasks;
 use crate::runnable::Runnable;
 use crate::CronError;
 use crate::FangTaskState;
+use crate::Finish;
 use crate::Scheduled::*;
 use crate::Task;
 use chrono::DateTime;
@@ -25,6 +26,8 @@ use thiserror::Error;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
+#[cfg(test)]
+use diesel::connection::SimpleConnection;
 #[cfg(test)]
 use dotenvy::dotenv;
 #[cfg(test)]
@@ -122,6 +125,41 @@ pub trait Queueable {
 
     /// Restarts the lease of a `FangTaskState::InProgress` task, so no other worker claims it while it runs.
     fn refresh_lease(&self, task: &Task) -> Result<(), QueueError>;
+
+    /// Finishes a run of `task` as `finish` says and, with `next`, schedules it like `schedule_task`.
+    ///
+    /// This default makes the two calls separately. `Queue` makes them in one transaction, so a run
+    /// is never finished without its next run scheduled.
+    fn finish_task(
+        &self,
+        task: &Task,
+        finish: Finish<'_>,
+        next: Option<&dyn Runnable>,
+    ) -> Result<(), QueueError> {
+        match finish {
+            Finish::Finished => {
+                self.update_task_state(task, FangTaskState::Finished)?;
+            }
+            Finish::Failed { error_message } => {
+                self.fail_task(task, error_message)?;
+            }
+            Finish::Retried {
+                backoff_seconds,
+                error_message,
+            } => {
+                self.schedule_retry(task, backoff_seconds, error_message)?;
+            }
+            Finish::Removed => {
+                self.remove_task(&task.id)?;
+            }
+        }
+
+        if let Some(next) = next {
+            self.schedule_task(next)?;
+        }
+
+        Ok(())
+    }
 }
 
 /// An async queue that can be used to enqueue tasks.
@@ -241,6 +279,41 @@ impl Queueable for Queue {
 
         Self::refresh_lease_query(&mut connection, task)
     }
+
+    fn finish_task(
+        &self,
+        task: &Task,
+        finish: Finish<'_>,
+        next: Option<&dyn Runnable>,
+    ) -> Result<(), QueueError> {
+        let mut connection = self.get_connection()?;
+
+        connection.transaction::<(), QueueError, _>(|conn| {
+            match finish {
+                Finish::Finished => {
+                    Self::update_task_state_query(conn, task, FangTaskState::Finished)?;
+                }
+                Finish::Failed { error_message } => {
+                    Self::fail_task_query(conn, task, error_message)?;
+                }
+                Finish::Retried {
+                    backoff_seconds,
+                    error_message,
+                } => {
+                    Self::schedule_retry_query(conn, task, backoff_seconds, error_message)?;
+                }
+                Finish::Removed => {
+                    Self::remove_task_query(conn, &task.id)?;
+                }
+            }
+
+            if let Some(next) = next {
+                Self::schedule_task_query(conn, next)?;
+            }
+
+            Ok(())
+        })
+    }
 }
 
 impl Queue {
@@ -254,6 +327,20 @@ impl Queue {
             .expect("Could not begin test transaction");
 
         Self::builder().connection_pool(pool).build()
+    }
+
+    /// Makes the DB refuse every new task, so a test can fail an insert inside a transaction
+    #[cfg(test)]
+    pub fn refuse_inserts(&self) {
+        self.get_connection()
+            .unwrap()
+            .batch_execute(
+                "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'insert refused'; END $$; \
+                 CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+            )
+            .unwrap();
     }
 
     /// Connect to the db if not connected
