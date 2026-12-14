@@ -1,0 +1,1 @@
+SELECT * FROM fang_tasks WHERE task_type = ? AND metadata->>'$.type' = ? AND state in ('new', 'retried') ORDER BY created_at

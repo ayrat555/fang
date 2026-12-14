@@ -20,11 +20,14 @@ use diesel::r2d2::PooledConnection;
 use diesel::result::Error as DieselError;
 use sha2::Digest;
 use sha2::Sha256;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
 use thiserror::Error;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
 
+#[cfg(test)]
+use diesel::connection::SimpleConnection;
 #[cfg(test)]
 use dotenvy::dotenv;
 #[cfg(test)]
@@ -234,6 +237,20 @@ impl Queue {
         Self::builder().connection_pool(pool).build()
     }
 
+    /// Makes the DB refuse every new task, so a test can fail an insert inside a transaction
+    #[cfg(test)]
+    pub fn refuse_inserts(&self) {
+        self.get_connection()
+            .unwrap()
+            .batch_execute(
+                "CREATE FUNCTION refuse_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+                 BEGIN RAISE EXCEPTION 'insert refused'; END $$; \
+                 CREATE TRIGGER refuse_insert BEFORE INSERT ON fang_tasks \
+                 FOR EACH ROW EXECUTE FUNCTION refuse_insert();",
+            )
+            .unwrap();
+    }
+
     /// Connect to the db if not connected
     pub fn get_connection(&self) -> Result<PoolConnection, QueueError> {
         let result = self.connection_pool.get();
@@ -246,28 +263,123 @@ impl Queue {
         Ok(result.unwrap())
     }
 
+    /// Makes the queued runs of cron tasks match `tasks`, every cron task the code declares. Call it at
+    /// startup, before the workers start. It returns how many waiting runs it removed.
+    ///
+    /// In one transaction, for the runs of the same Rust types and task types as `tasks`:
+    /// - A waiting run of a task in `tasks` is kept. A `FangTaskState::New` one that isn't due yet moves to
+    ///   the task's next run time, so a changed cron pattern applies right away. A `FangTaskState::Retried`
+    ///   one keeps its backoff.
+    /// - Every other waiting run is removed, like one left by a task whose fields changed.
+    /// - A task in `tasks` with no waiting run is scheduled.
+    ///
+    /// `FangTaskState::InProgress` runs, and runs of other types, are left alone. Every task must be `uniq()`.
+    pub fn sync_cron_tasks(&self, tasks: &[&dyn Runnable]) -> Result<usize, QueueError> {
+        let cron_tasks = tasks
+            .iter()
+            .map(|task| {
+                if task.uniq() {
+                    Ok((
+                        *task,
+                        serde_json::to_value(task).unwrap(),
+                        Self::scheduled_at(*task)?,
+                    ))
+                } else {
+                    Err(QueueError::TaskNotUniqError)
+                }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let now = Self::current_time();
+
+        let next_runs: HashMap<String, DateTime<Utc>> = cron_tasks
+            .iter()
+            .map(|(_, metadata, scheduled_at)| {
+                (Self::calculate_hash(metadata.to_string()), *scheduled_at)
+            })
+            .collect();
+
+        // typetag stores each task's Rust type name under "type"
+        let types: BTreeSet<(String, String)> = cron_tasks
+            .iter()
+            .map(|(task, metadata, _)| {
+                (
+                    task.task_type(),
+                    metadata["type"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+
+        let mut connection = self.get_connection()?;
+
+        connection.transaction::<usize, QueueError, _>(|conn| {
+            let mut kept = HashSet::new();
+            let mut removed = 0;
+
+            for (task_type, type_name) in &types {
+                let waiting = fang_tasks::table
+                    .filter(fang_tasks::task_type.eq(task_type))
+                    .filter(
+                        fang_tasks::metadata
+                            .retrieve_by_path_as_text(vec!["type"])
+                            .eq(type_name),
+                    )
+                    .filter(
+                        fang_tasks::state.eq_any(vec![FangTaskState::New, FangTaskState::Retried]),
+                    )
+                    .order(fang_tasks::created_at.asc())
+                    .load::<Task>(conn)?;
+
+                for task in waiting {
+                    match task.uniq_hash.clone().filter(|hash| !kept.contains(hash)) {
+                        Some(hash) if next_runs.contains_key(&hash) => {
+                            if task.state == FangTaskState::New && task.scheduled_at > now {
+                                diesel::update(&task)
+                                    .set((
+                                        fang_tasks::scheduled_at.eq(next_runs[&hash]),
+                                        fang_tasks::updated_at.eq(now),
+                                    ))
+                                    .execute(conn)?;
+                            }
+
+                            kept.insert(hash);
+                        }
+                        _ => {
+                            removed += Self::remove_task_query(conn, &task.id)?;
+                        }
+                    }
+                }
+            }
+
+            for (task, metadata, scheduled_at) in &cron_tasks {
+                if kept.insert(Self::calculate_hash(metadata.to_string())) {
+                    Self::insert_query(conn, *task, *scheduled_at)?;
+                }
+            }
+
+            Ok(removed)
+        })
+    }
+
     pub fn schedule_task_query(
         connection: &mut PgConnection,
         params: &dyn Runnable,
     ) -> Result<Task, QueueError> {
-        let scheduled_at = match params.cron() {
-            Some(scheduled) => match scheduled {
-                CronPattern(cron_pattern) => {
-                    let schedule = Schedule::from_str(&cron_pattern)?;
-                    let mut iterator = schedule.upcoming(Utc);
-
-                    iterator
-                        .next()
-                        .ok_or(QueueError::CronError(CronError::NoTimestampsError))?
-                }
-                ScheduleOnce(datetime) => datetime,
-            },
-            None => {
-                return Err(QueueError::CronError(CronError::TaskNotSchedulableError));
-            }
-        };
+        let scheduled_at = Self::scheduled_at(params)?;
 
         Self::insert_query(connection, params, scheduled_at)
+    }
+
+    /// When a task's next run is due, by its `cron`
+    fn scheduled_at(task: &dyn Runnable) -> Result<DateTime<Utc>, QueueError> {
+        match task.cron() {
+            Some(CronPattern(cron_pattern)) => Schedule::from_str(&cron_pattern)?
+                .upcoming(Utc)
+                .next()
+                .ok_or(QueueError::CronError(CronError::NoTimestampsError)),
+            Some(ScheduleOnce(datetime)) => Ok(datetime),
+            None => Err(QueueError::CronError(CronError::TaskNotSchedulableError)),
+        }
     }
 
     fn calculate_hash(json: String) -> String {

@@ -1,8 +1,6 @@
 use dotenvy::dotenv;
 use fang::asynk::async_queue::AsyncQueue;
-use fang::asynk::async_queue::AsyncQueueable;
 use fang::asynk::async_worker_pool::AsyncWorkerPool;
-use fang::AsyncRunnable;
 use simple_cron_async_worker::{MyCronTask, MyEveryNSecsCronTask};
 use std::env;
 use std::time::Duration;
@@ -23,6 +21,19 @@ async fn main() {
     queue.connect().await.unwrap();
     log::info!("Queue connected...");
 
+    let task = MyEveryNSecsCronTask { every_n_secs: 30 };
+
+    // Replaces the waiting runs of earlier versions of these tasks, like one with another `every_n_secs`
+    queue
+        .sync_cron_tasks(&[&MyCronTask {}, &task])
+        .await
+        .unwrap();
+
+    log::info!(
+        "Every {} seconds task scheduled from main ...",
+        task.every_n_secs
+    );
+
     let mut pool: AsyncWorkerPool<AsyncQueue> = AsyncWorkerPool::builder()
         .number_of_workers(10_u32)
         .queue(queue.clone())
@@ -32,25 +43,6 @@ async fn main() {
 
     pool.start().await;
     log::info!("Workers started ...");
-
-    let task = MyCronTask {};
-
-    queue
-        .schedule_task(&task as &dyn AsyncRunnable)
-        .await
-        .unwrap();
-
-    let task = MyEveryNSecsCronTask { every_n_secs: 30 };
-
-    queue
-        .schedule_task(&task as &dyn AsyncRunnable)
-        .await
-        .unwrap();
-
-    log::info!(
-        "Every {} seconds task scheduled from main ...",
-        task.every_n_secs
-    );
 
     tokio::time::sleep(Duration::from_secs(100)).await;
 }

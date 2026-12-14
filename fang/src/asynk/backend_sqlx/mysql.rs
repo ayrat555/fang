@@ -14,6 +14,9 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_MYSQL: &str =
     include_str!("../queries_mysql/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_MYSQL: &str = include_str!("../queries_mysql/find_task_by_id.sql");
 const RETRY_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/retry_task.sql");
+const FIND_WAITING_TASKS_BY_TYPE_QUERY_MYSQL: &str =
+    include_str!("../queries_mysql/find_waiting_tasks_by_type.sql");
+const RESCHEDULE_TASK_QUERY_MYSQL: &str = include_str!("../queries_mysql/reschedule_task.sql");
 
 use chrono::Duration;
 use chrono::{DateTime, Utc};
@@ -444,6 +447,21 @@ impl BackendSqlXMySQL {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::SyncCronTasks => {
+                let removed = <BackendSqlXMySQL as FangQueryable<MySql>>::sync_cron_tasks(
+                    (
+                        FIND_WAITING_TASKS_BY_TYPE_QUERY_MYSQL,
+                        RESCHEDULE_TASK_QUERY_MYSQL,
+                        REMOVE_TASK_QUERY_MYSQL,
+                        INSERT_TASK_UNIQ_QUERY_MYSQL,
+                    ),
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(removed))
             }
         }
     }

@@ -1,0 +1,1 @@
+SELECT id , metadata , error_message, state::text , task_type , uniq_hash, retries , scheduled_at , created_at , updated_at FROM fang_tasks WHERE task_type = $1 AND metadata->>'type' = $2 AND state in ('new', 'retried') ORDER BY created_at

@@ -20,6 +20,10 @@ const FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES: &str =
 const FIND_TASK_BY_ID_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_id.sql");
 const RETRY_TASK_QUERY_POSTGRES: &str = include_str!("../queries_postgres/retry_task.sql");
+const FIND_WAITING_TASKS_BY_TYPE_QUERY_POSTGRES: &str =
+    include_str!("../queries_postgres/find_waiting_tasks_by_type.sql");
+const RESCHEDULE_TASK_QUERY_POSTGRES: &str =
+    include_str!("../queries_postgres/reschedule_task.sql");
 
 #[derive(Debug, Clone)]
 pub(super) struct BackendSqlXPg {}
@@ -210,6 +214,21 @@ impl BackendSqlXPg {
                 .await?;
 
                 Ok(Res::Task(task))
+            }
+            Q::SyncCronTasks => {
+                let removed = <BackendSqlXPg as FangQueryable<Postgres>>::sync_cron_tasks(
+                    (
+                        FIND_WAITING_TASKS_BY_TYPE_QUERY_POSTGRES,
+                        RESCHEDULE_TASK_QUERY_POSTGRES,
+                        REMOVE_TASK_QUERY_POSTGRES,
+                        INSERT_TASK_UNIQ_QUERY_POSTGRES,
+                    ),
+                    pool,
+                    params,
+                )
+                .await?;
+
+                Ok(Res::Bigint(removed))
             }
         }
     }

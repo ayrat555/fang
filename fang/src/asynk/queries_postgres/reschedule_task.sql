@@ -1,0 +1,1 @@
+UPDATE "fang_tasks" SET "scheduled_at" = $1 , "updated_at" = $2 WHERE id = $3::uuid

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- add `sync_cron_tasks` to `AsyncQueue` and `Queue`, which makes the queued cron tasks match the code's - [#169]
+
+[#169]: https://github.com/ayrat555/fang/issues/169
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]

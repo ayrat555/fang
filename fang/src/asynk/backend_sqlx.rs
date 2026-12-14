@@ -6,6 +6,7 @@ use {
     sqlx::FromRow, sqlx::IntoArguments, sqlx::Pool, sqlx::Type,
 };
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Debug;
 use typed_builder::TypedBuilder;
 use uuid::Uuid;
@@ -56,6 +57,15 @@ pub(crate) struct QueryParams<'a> {
     backoff_seconds: Option<u32>,
     #[builder(default, setter(strip_option))]
     task: Option<&'a Task>,
+    #[builder(default, setter(strip_option))]
+    cron_tasks: Option<&'a [CronTask]>,
+}
+
+/// A cron task the code declares, with its next run time
+pub(crate) struct CronTask {
+    pub(crate) metadata: serde_json::Value,
+    pub(crate) task_type: String,
+    pub(crate) scheduled_at: DateTime<Utc>,
 }
 
 pub(crate) enum Res {
@@ -129,6 +139,7 @@ pub(crate) enum SqlXQuery {
     FindTaskById,
     RetryTask,
     InsertTaskIfNotExists,
+    SyncCronTasks,
 }
 
 use crate::AsyncQueueError;
@@ -155,6 +166,7 @@ where
     for<'r> &'r Uuid: Encode<'r, DB> + Type<DB>,
     for<'r> &'r serde_json::Value: Encode<'r, DB> + Type<DB>,
     for<'r> &'r Pool<DB>: Executor<'r, Database = DB>,
+    for<'c> &'c mut DB::Connection: Executor<'c, Database = DB>,
     for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
@@ -419,5 +431,99 @@ where
             Some(task) => Ok(task),
             None => Self::insert_task_uniq(queries.1, pool, params).await,
         }
+    }
+
+    /// Makes the waiting runs of the declared cron tasks' Rust types and task types match them, in one
+    /// transaction, and returns how many it removed. A waiting run of a declared task is kept, and a `new` one
+    /// that isn't due yet moves to the task's next run time. Every other waiting run is removed, and a declared
+    /// task with no waiting run is inserted.
+    async fn sync_cron_tasks(
+        queries: (&str, &str, &str, &str),
+        pool: &Pool<DB>,
+        params: QueryParams<'_>,
+    ) -> Result<u64, AsyncQueueError> {
+        let (find_query, reschedule_query, remove_query, insert_query) = queries;
+
+        let cron_tasks = params.cron_tasks.unwrap();
+
+        let now = Utc::now();
+
+        let next_runs: HashMap<String, DateTime<Utc>> = cron_tasks
+            .iter()
+            .map(|task| {
+                (
+                    calculate_hash(&task.metadata.to_string()),
+                    task.scheduled_at,
+                )
+            })
+            .collect();
+
+        // typetag stores each task's Rust type name under "type"
+        let types: BTreeSet<(&str, &str)> = cron_tasks
+            .iter()
+            .map(|task| {
+                (
+                    task.task_type.as_str(),
+                    task.metadata["type"].as_str().unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        let mut transaction = pool.begin().await?;
+
+        let mut kept = HashSet::new();
+        let mut removed = 0;
+
+        for (task_type, type_name) in types {
+            let waiting: Vec<Task> = sqlx::query_as(find_query)
+                .bind(task_type)
+                .bind(type_name)
+                .fetch_all(&mut *transaction)
+                .await?;
+
+            for task in waiting {
+                match task.uniq_hash.filter(|hash| !kept.contains(hash)) {
+                    Some(hash) if next_runs.contains_key(&hash) => {
+                        if task.state == FangTaskState::New && task.scheduled_at > now {
+                            sqlx::query(reschedule_query)
+                                .bind(next_runs[&hash])
+                                .bind(now)
+                                .bind(&task.id)
+                                .execute(&mut *transaction)
+                                .await?;
+                        }
+
+                        kept.insert(hash);
+                    }
+                    _ => {
+                        sqlx::query(remove_query)
+                            .bind(&task.id)
+                            .execute(&mut *transaction)
+                            .await?;
+
+                        removed += 1;
+                    }
+                }
+            }
+        }
+
+        for task in cron_tasks {
+            let uniq_hash = calculate_hash(&task.metadata.to_string());
+
+            if kept.insert(uniq_hash.clone()) {
+                sqlx::query(insert_query)
+                    .bind(&Uuid::new_v4())
+                    .bind(&task.metadata)
+                    .bind(task.task_type.as_str())
+                    .bind(uniq_hash)
+                    .bind(task.scheduled_at)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+
+        transaction.commit().await?;
+
+        Ok(removed)
     }
 }
