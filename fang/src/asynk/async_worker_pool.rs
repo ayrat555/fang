@@ -54,12 +54,22 @@ where
         )
         .await;
 
-        if (join_handle.await).is_err() {
-            error!(
-                "Worker {} stopped. Restarting. the number of restarts {}",
-                worker_number, restarts,
-            );
-            Self::supervise_task(pool, restarts, worker_number).await;
+        match join_handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                error!(
+                    "Worker {} failed: {:?}. Restarting. the number of restarts {}",
+                    worker_number, error, restarts,
+                );
+                Self::supervise_task(pool, restarts, worker_number).await;
+            }
+            Err(_) => {
+                error!(
+                    "Worker {} stopped. Restarting. the number of restarts {}",
+                    worker_number, restarts,
+                );
+                Self::supervise_task(pool, restarts, worker_number).await;
+            }
         }
     }
 

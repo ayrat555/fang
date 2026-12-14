@@ -89,6 +89,8 @@ where
         tokio::time::sleep(self.sleep_params.sleep_period).await;
     }
 
+    /// Runs tasks until the process exits. A queue error is logged and the worker keeps polling, since a
+    /// worker that returned would leave its task type with one worker fewer.
     pub(crate) async fn run_tasks(&mut self) -> Result<(), FangError> {
         loop {
             //fetch task
@@ -98,20 +100,38 @@ where
                 .await
             {
                 Ok(Some(task)) => {
-                    let actual_task: Box<dyn AsyncRunnable> =
-                        serde_json::from_value(task.metadata.clone())?;
-
-                    let cron = actual_task.cron();
-
                     self.sleep_params.maybe_reset_sleep_period();
 
-                    // run scheduled task
-                    self.run(&task, &*actual_task).await?;
+                    match serde_json::from_value::<Box<dyn AsyncRunnable>>(task.metadata.clone()) {
+                        Ok(actual_task) => {
+                            let cron = actual_task.cron();
 
-                    // check if task is scheduled or not
-                    if let Some(CronPattern(_)) = cron {
-                        // program task
-                        self.queue.schedule_task(&*actual_task).await?;
+                            // run scheduled task
+                            if let Err(error) = self.run(&task, &*actual_task).await {
+                                error!("Failed to finish task {}: {:?}", task.id, error);
+                            }
+
+                            // check if task is scheduled or not
+                            if let Some(CronPattern(_)) = cron {
+                                // program task
+                                if let Err(error) = self.queue.schedule_task(&*actual_task).await {
+                                    error!(
+                                        "Failed to schedule the next run of task {}: {:?}",
+                                        task.id, error
+                                    );
+                                }
+                            }
+                        }
+                        // Failed rather than left in progress, where no worker would claim it again
+                        Err(error) => {
+                            error!("Failed to deserialize task {}: {:?}", task.id, error);
+
+                            if let Err(error) =
+                                self.queue.fail_task(&task, &error.to_string()).await
+                            {
+                                error!("Failed to mark task {} as failed: {:?}", task.id, error);
+                            }
+                        }
                     }
                 }
                 Ok(None) => {
@@ -246,6 +266,7 @@ impl<'a> AsyncWorkerTest<'a> {
 
 #[cfg(test)]
 mod async_worker_tests {
+    use super::AsyncWorker;
     use super::AsyncWorkerTest;
     use crate::asynk::async_queue::AsyncQueue;
     use crate::asynk::async_queue::AsyncQueueable;
@@ -258,7 +279,8 @@ mod async_worker_tests {
     use async_trait::async_trait;
     use chrono::Duration;
     use chrono::Utc;
-    use serde::{Deserialize, Serialize};
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize};
 
     #[derive(Serialize, Deserialize)]
     struct WorkerAsyncTask {
@@ -347,6 +369,46 @@ mod async_worker_tests {
 
         fn max_retries(&self) -> i32 {
             2
+        }
+    }
+
+    /// Removes its own row while it runs, like a task that another worker also claimed and finished first
+    #[derive(Serialize, Deserialize)]
+    struct SelfRemovingTask {
+        pub number: u16,
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for SelfRemovingTask {
+        async fn run(&self, queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            queueable.remove_task_by_metadata(self).await?;
+            Ok(())
+        }
+
+        fn uniq(&self) -> bool {
+            true
+        }
+    }
+
+    /// Its metadata never deserializes, like a task whose struct changed after it was queued
+    #[derive(Serialize, Deserialize)]
+    struct UndecodableTask {
+        #[serde(deserialize_with = "UndecodableTask::refuse")]
+        pub number: u16,
+    }
+
+    impl UndecodableTask {
+        fn refuse<'de, D: Deserializer<'de>>(_: D) -> Result<u16, D::Error> {
+            Err(D::Error::custom("the task's struct changed"))
+        }
+    }
+
+    #[typetag::serde]
+    #[async_trait]
+    impl AsyncRunnable for UndecodableTask {
+        async fn run(&self, _queueable: &dyn AsyncQueueable) -> Result<(), FangError> {
+            Ok(())
         }
     }
 
@@ -561,6 +623,57 @@ mod async_worker_tests {
 
     async fn insert_task(test: &mut AsyncQueue, task: &dyn AsyncRunnable) -> Task {
         test.insert_task(task).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_worker_keeps_running_after_a_queue_error() {
+        let mut test = AsyncQueue::test_postgres().await;
+
+        insert_task(&mut test, &SelfRemovingTask { number: 1 }).await;
+        let next = insert_task(&mut test, &SelfRemovingTask { number: 2 }).await;
+
+        let mut worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .retention_mode(RetentionMode::RemoveAll)
+            .build();
+
+        // Removing each finished task fails, since its run already removed its row
+        let running =
+            tokio::time::timeout(std::time::Duration::from_secs(2), worker.run_tasks()).await;
+
+        assert!(running.is_err(), "the worker stopped: {running:?}");
+        assert!(
+            test.find_task_by_id(&next.id).await.is_err(),
+            "the next task never ran"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_that_does_not_deserialize_is_failed() {
+        let mut test = AsyncQueue::test_postgres().await;
+
+        let undecodable = insert_task(&mut test, &UndecodableTask { number: 1 }).await;
+        let next = insert_task(&mut test, &WorkerAsyncTask { number: 2 }).await;
+
+        let mut worker = AsyncWorker::<AsyncQueue>::builder()
+            .queue(test.clone())
+            .retention_mode(RetentionMode::RemoveFinished)
+            .build();
+
+        let running =
+            tokio::time::timeout(std::time::Duration::from_secs(2), worker.run_tasks()).await;
+
+        assert!(running.is_err(), "the worker stopped: {running:?}");
+        let failed = test.find_task_by_id(&undecodable.id).await.unwrap();
+        assert_eq!(FangTaskState::Failed, failed.state);
+        assert!(failed
+            .error_message
+            .unwrap()
+            .contains("the task's struct changed"));
+        assert!(
+            test.find_task_by_id(&next.id).await.is_err(),
+            "the next task never ran"
+        );
     }
 
     #[tokio::test]
