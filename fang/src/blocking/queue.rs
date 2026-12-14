@@ -338,7 +338,10 @@ impl Queue {
         }
     }
 
-    pub fn fetch_task_query(connection: &mut PgConnection, task_type: String) -> Option<Task> {
+    pub fn fetch_task_query(
+        connection: &mut PgConnection,
+        task_type: String,
+    ) -> Result<Option<Task>, QueueError> {
         Self::fetch_task_of_type_query(connection, &task_type, None)
     }
 
@@ -353,7 +356,7 @@ impl Queue {
             .map_err(|_| QueueError::TimeError)?;
 
         connection.transaction::<Option<Task>, QueueError, _>(|conn| {
-            let found_task = Self::fetch_task_of_type_query(conn, &task_type, stale_before);
+            let found_task = Self::fetch_task_of_type_query(conn, &task_type, stale_before)?;
 
             if found_task.is_none() {
                 return Ok(None);
@@ -497,8 +500,8 @@ impl Queue {
         connection: &mut PgConnection,
         task_type: &str,
         stale_before: Option<DateTime<Utc>>,
-    ) -> Option<Task> {
-        fang_tasks::table
+    ) -> Result<Option<Task>, QueueError> {
+        Ok(fang_tasks::table
             .order(fang_tasks::created_at.asc())
             .order(fang_tasks::scheduled_at.asc())
             .limit(1)
@@ -514,7 +517,7 @@ impl Queue {
             .for_update()
             .skip_locked()
             .get_result::<Task>(connection)
-            .ok()
+            .optional()?)
     }
 
     fn find_task_by_uniq_hash_query(

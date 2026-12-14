@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- claim a task in one atomic step in `AsyncQueue::fetch_and_touch_task`, and return its database errors - [#165]
+- claim a task in one atomic step in `AsyncQueue::fetch_and_touch_task`, and return the claim's database errors in both queues - [#165]
+- **breaking:** `Queue::fetch_task_query` returns a `Result` - [#165]
 - add a `lease` option to `AsyncWorkerPool` and `WorkerPool`, so a task left `in_progress` by a stopped worker is claimed again as a retry - [#167]
 - **breaking:** `AsyncQueueable::fetch_and_touch_task`, `Queueable::fetch_and_touch_task` and `Queue::fetch_and_touch_query` take a `lease`, both queue traits have a new `refresh_lease` method, and `QueueError` has a new `TimeError` variant - [#167]
 
