@@ -63,6 +63,7 @@ impl AsyncRunnable for AsyncTaskSchedule {
 /// + `$q`: Full path to type that implements `AsyncQueueable`
 /// + `$e`: An expression that returns a value of `$q` suitable for testing.
 ///   + Multiple values returned by `$e` must be able to be interacted with concurrently without interfering with each other.
+///   + `$q` must have a `with_max_pool_size` method that opens more connections to the same storage.
 macro_rules! test_asynk_queue {
     ($mod:ident, $q:ty, $e:expr) => {
         mod $mod {
@@ -243,6 +244,37 @@ macro_rules! test_asynk_queue {
 
                 assert_eq!(Some(2), number);
                 assert_eq!(Some("AsyncTask"), type_task);
+            }
+
+            #[tokio::test]
+            async fn fetch_and_touch_claims_each_task_once() {
+                let test: $q = $e.await;
+                let workers = test.with_max_pool_size(8).await;
+
+                for number in 0..20 {
+                    test.insert_task(&AsyncTask { number }).await.unwrap();
+                }
+
+                let mut claims = tokio::task::JoinSet::new();
+                for _ in 0..8 {
+                    let worker = workers.clone();
+                    claims.spawn(async move {
+                        let mut claimed = Vec::new();
+                        while let Some(task) = worker.fetch_and_touch_task(None).await.unwrap() {
+                            claimed.push(task.id);
+                        }
+                        claimed
+                    });
+                }
+
+                let mut ids = Vec::new();
+                while let Some(claimed) = claims.join_next().await {
+                    ids.extend(claimed.unwrap());
+                }
+                let distinct: std::collections::HashSet<_> = ids.iter().collect();
+
+                assert_eq!(20, distinct.len());
+                assert_eq!(20, ids.len());
             }
 
             #[tokio::test]

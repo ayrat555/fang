@@ -11,7 +11,8 @@ const REMOVE_TASK_BY_METADATA_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/remove_task_by_metadata.sql");
 const REMOVE_TASKS_TYPE_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/remove_tasks_type.sql");
-const FETCH_TASK_TYPE_QUERY_SQLITE: &str = include_str!("../queries_sqlite/fetch_task_type.sql");
+const FETCH_AND_TOUCH_TASK_QUERY_SQLITE: &str =
+    include_str!("../queries_sqlite/fetch_and_touch_task.sql");
 const FIND_TASK_BY_UNIQ_HASH_QUERY_SQLITE: &str =
     include_str!("../queries_sqlite/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_SQLITE: &str = include_str!("../queries_sqlite/find_task_by_id.sql");
@@ -163,14 +164,14 @@ impl BackendSqlXSQLite {
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::fetch_task_type(
-                    FETCH_TASK_TYPE_QUERY_SQLITE,
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::fetch_and_touch_task(
+                    FETCH_AND_TOUCH_TASK_QUERY_SQLITE,
                     pool,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task = <BackendSqlXSQLite as FangQueryable<Sqlite>>::find_task_by_id(

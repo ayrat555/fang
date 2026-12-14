@@ -1,0 +1,1 @@
+UPDATE fang_tasks SET state = 'in_progress', updated_at = $2 WHERE id = (SELECT id FROM fang_tasks WHERE task_type = $1 AND state in ('new', 'retried') AND $2 >= scheduled_at ORDER BY created_at ASC, scheduled_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id , metadata , error_message, state::text , task_type , uniq_hash, retries , scheduled_at , created_at , updated_at

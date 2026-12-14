@@ -306,27 +306,11 @@ impl AsyncQueue {
         let query_params = QueryParams::builder().task_type(&task_type).build();
 
         let task = backend
-            .execute_query(SqlXQuery::FetchTaskType, pool, query_params)
-            .await
-            .map(|val| val.unwrap_task())
-            .ok();
+            .execute_query(SqlXQuery::FetchAndTouchTask, pool, query_params)
+            .await?
+            .unwrap_maybe_task();
 
-        let result_task = if let Some(some_task) = task {
-            let query_params = QueryParams::builder()
-                .uuid(&some_task.id)
-                .state(FangTaskState::InProgress)
-                .build();
-
-            let task = backend
-                .execute_query(SqlXQuery::UpdateTaskState, pool, query_params)
-                .await?
-                .unwrap_task();
-
-            Some(task)
-        } else {
-            None
-        };
-        Ok(result_task)
+        Ok(task)
     }
 
     async fn insert_task_query(
@@ -627,6 +611,20 @@ impl AsyncQueueable for AsyncQueue {
             .unwrap_task();
 
         Ok(failed_task)
+    }
+}
+
+#[cfg(test)]
+impl AsyncQueue {
+    /// Another queue on the same DB, with its own pool of `max_pool_size` connections
+    pub(crate) async fn with_max_pool_size(&self, max_pool_size: u32) -> Self {
+        let mut queue = Self::builder()
+            .uri(self.uri.clone())
+            .max_pool_size(max_pool_size)
+            .build();
+
+        queue.connect().await.unwrap();
+        queue
     }
 }
 

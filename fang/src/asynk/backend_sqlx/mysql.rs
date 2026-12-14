@@ -75,6 +75,50 @@ impl<'a> FromRow<'a, MySqlRow> for Task {
 }
 
 impl FangQueryable<MySql> for BackendSqlXMySQL {
+    /// MySQL has no `UPDATE ... RETURNING`, so the select's row lock is held in a transaction until the update commits
+    async fn fetch_and_touch_task(
+        query: &str,
+        pool: &Pool<MySql>,
+        params: QueryParams<'_>,
+    ) -> Result<Option<Task>, AsyncQueueError> {
+        let task_type = params.task_type.unwrap();
+
+        let now = Utc::now();
+
+        let state_str: &str = FangTaskState::InProgress.into();
+
+        let mut transaction = pool.begin().await?;
+
+        let found: Option<Task> = sqlx::query_as(query)
+            .bind(task_type)
+            .bind(now)
+            .fetch_optional(&mut *transaction)
+            .await?;
+
+        let task = match found {
+            Some(found) => {
+                sqlx::query(UPDATE_TASK_STATE_QUERY_MYSQL)
+                    .bind(state_str)
+                    .bind(now)
+                    .bind(found.id)
+                    .execute(&mut *transaction)
+                    .await?;
+
+                let task: Task = sqlx::query_as(FIND_TASK_BY_ID_QUERY_MYSQL)
+                    .bind(found.id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+
+                Some(task)
+            }
+            None => None,
+        };
+
+        transaction.commit().await?;
+
+        Ok(task)
+    }
+
     async fn insert_task(
         query: &str,
         pool: &Pool<MySql>,
@@ -403,14 +447,14 @@ impl BackendSqlXMySQL {
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXMySQL as FangQueryable<MySql>>::fetch_task_type(
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXMySQL as FangQueryable<MySql>>::fetch_and_touch_task(
                     FETCH_TASK_TYPE_QUERY_MYSQL,
                     pool,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task: Task = <BackendSqlXMySQL as FangQueryable<MySql>>::find_task_by_id(

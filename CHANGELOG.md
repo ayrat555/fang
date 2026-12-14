@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- claim a task in one atomic step in `AsyncQueue::fetch_and_touch_task`, and return its database errors - [#165]
+
+[#165]: https://github.com/ayrat555/fang/issues/165
+
 ## 0.11.0 (2026-07-02)
 
 - add `msrv` job to CI, pin `1.88` as MSRV - [#162]

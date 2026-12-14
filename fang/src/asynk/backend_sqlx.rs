@@ -61,6 +61,7 @@ pub(crate) struct QueryParams<'a> {
 pub(crate) enum Res {
     Bigint(u64),
     Task(Task),
+    MaybeTask(Option<Task>),
 }
 
 impl Res {
@@ -75,6 +76,13 @@ impl Res {
         match self {
             Res::Task(task) => task,
             _ => panic!("Can not unwrap a task"),
+        }
+    }
+
+    pub(crate) fn unwrap_maybe_task(self) -> Option<Task> {
+        match self {
+            Res::MaybeTask(task) => task,
+            _ => panic!("Can not unwrap an optional task"),
         }
     }
 }
@@ -125,7 +133,7 @@ pub(crate) enum SqlXQuery {
     RemoveTask,
     RemoveTaskByMetadata,
     RemoveTaskType,
-    FetchTaskType,
+    FetchAndTouchTask,
     FindTaskById,
     RetryTask,
     InsertTaskIfNotExists,
@@ -158,21 +166,22 @@ where
     for<'r> <DB as Database>::Arguments<'r>: IntoArguments<'r, DB>,
     <DB as Database>::QueryResult: Into<AnyQueryResult>,
 {
-    async fn fetch_task_type(
+    /// Claims the oldest due task of a type in one statement, so no other worker can claim it in between
+    async fn fetch_and_touch_task(
         query: &str,
         pool: &Pool<DB>,
         params: QueryParams<'_>,
-    ) -> Result<Task, AsyncQueueError> {
+    ) -> Result<Option<Task>, AsyncQueueError> {
         // Unwraps by QueryParams are safe because the responsibility is of the caller
         // and the caller is the library itself
         let task_type = params.task_type.unwrap();
 
         let now = Utc::now();
 
-        let task: Task = sqlx::query_as(query)
+        let task: Option<Task> = sqlx::query_as(query)
             .bind(task_type)
             .bind(now)
-            .fetch_one(pool)
+            .fetch_optional(pool)
             .await?;
 
         Ok(task)

@@ -13,8 +13,8 @@ const REMOVE_TASK_BY_METADATA_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/remove_task_by_metadata.sql");
 const REMOVE_TASKS_TYPE_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/remove_tasks_type.sql");
-const FETCH_TASK_TYPE_QUERY_POSTGRES: &str =
-    include_str!("../queries_postgres/fetch_task_type.sql");
+const FETCH_AND_TOUCH_TASK_QUERY_POSTGRES: &str =
+    include_str!("../queries_postgres/fetch_and_touch_task.sql");
 const FIND_TASK_BY_UNIQ_HASH_QUERY_POSTGRES: &str =
     include_str!("../queries_postgres/find_task_by_uniq_hash.sql");
 const FIND_TASK_BY_ID_QUERY_POSTGRES: &str =
@@ -170,14 +170,14 @@ impl BackendSqlXPg {
 
                 Ok(Res::Bigint(affected_rows))
             }
-            Q::FetchTaskType => {
-                let task = <BackendSqlXPg as FangQueryable<Postgres>>::fetch_task_type(
-                    FETCH_TASK_TYPE_QUERY_POSTGRES,
+            Q::FetchAndTouchTask => {
+                let task = <BackendSqlXPg as FangQueryable<Postgres>>::fetch_and_touch_task(
+                    FETCH_AND_TOUCH_TASK_QUERY_POSTGRES,
                     pool,
                     params,
                 )
                 .await?;
-                Ok(Res::Task(task))
+                Ok(Res::MaybeTask(task))
             }
             Q::FindTaskById => {
                 let task = <BackendSqlXPg as FangQueryable<Postgres>>::find_task_by_id(
